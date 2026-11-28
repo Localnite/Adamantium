@@ -1,4 +1,15 @@
 #pragma once
+
+// Bot spawning and ticking (see BotBrain.h for the decision logic).
+//
+// Map of this file:
+//   Crash diagnostics  - vectored exception handler and hang watchdog.
+//   Classes/cosmetics  - bot controller classes, hero parts, inventory, names, loadouts.
+//   PlayerBot          - one simulated player: spawn, controller, inventory, death.
+//   Bot tests          - -BOT_* options, AI/nav probes and the scripted test run.
+//   Population         - playlist squad size, bot fill, team assignment.
+//   Diagnostics        - kill feed, death causes, bot performance counters.
+//   Tick               - the per-frame entry point called from NetDriver.cpp.
 #include <map>
 #include <unordered_set>
 
@@ -14,7 +25,10 @@
 #include "RebootConfig.h"
 #include "ZoneFinder.h"
 
-// ---- crash diagnostics: a vectored handler that writes where we died to reboot.log (the minidump from Wine has no usable callstack) ----
+// ===========================================================================
+// Crash diagnostics - a vectored handler that writes where we died to
+// reboot.log (the minidump from Wine has no usable callstack).
+// ===========================================================================
 inline const char* gBotBreadcrumb = "none";
 inline int gBotBreadcrumbId = -1;
 inline int gNextBotId = 0;
@@ -242,6 +256,10 @@ inline int HangCopyStack(uint64_t Rsp, uint64_t* Out, int Max)
 	return Count;
 }
 
+// ===========================================================================
+// Hang watchdog - a second thread that detects a frozen game thread and logs
+// where it was stuck. It must stay free of C++ objects in the fault paths.
+// ===========================================================================
 inline DWORD WINAPI HangWatchdogThread(LPVOID)
 {
 	constexpr uint64_t HangSeconds = 20; // a 98-bot fill blocks the game thread ~11 s on 1.10; the backend gives up after 45 s
@@ -377,6 +395,10 @@ public:
 	int NumPlayersEncountered;
 };
 
+// ===========================================================================
+// Bot classes and cosmetics - find the game's AI classes, preload hero parts,
+// and build a loadout/name for each bot.
+// ===========================================================================
 static inline void EnableBotServerSimulation(AController* Controller, AFortPlayerPawnAthena* Pawn, AFortPlayerStateAthena* PlayerState);
 
 // Team numbers. The first player team is DefaultFirstTeam of the playlist (2 or 3 depending on the build; Reboot always assumed 3). The game turned down
@@ -695,7 +717,9 @@ public:
 		auto GameState = Cast<AFortGameStateAthena>(GetWorld()->GetGameState());
 		auto GameMode = Cast<AFortGameModeAthena>(GetWorld()->GetGameMode());
 
-		if (!ShouldUseAIBotController()) // TODO REWRITE
+		// The game's AI bot controller exposes its inventory differently from a player
+		// controller, so each needs its own path here.
+		if (!ShouldUseAIBotController())
 		{
 			AFortInventory** Inventory = nullptr;
 
@@ -1026,6 +1050,10 @@ public:
 	}
 };
 
+// ===========================================================================
+// PlayerBot - one simulated player, from spawn through inventory to death.
+// This list is shared with the game's own spawn and tick hooks.
+// ===========================================================================
 inline std::vector<PlayerBot> AllPlayerBotsToTick; // not static: Tick() (NetDriver.cpp) and SpawnBot() (FortGameModeAthena.cpp) must share one list
 
 // ENetRole: 0 None, 1 SimulatedProxy, 2 AutonomousProxy, 3 Authority
@@ -1231,6 +1259,10 @@ namespace Bots
 
 	static inline BotTestOptions gTest;
 
+	// ===========================================================================
+	// Bot tests - -BOT_* options, AI/nav probes and the scripted test run.
+	// All of it is silent in a normal match.
+	// ===========================================================================
 	static const BotTestOptions& TestOptions()
 	{
 		if (gTest.bParsed)
@@ -2400,9 +2432,10 @@ namespace Bots
 		}
 	}
 
-	// Bots hold the high team numbers and real players the low ones; the two only meet when there are more than 100 players. When a real
-	// player lands on a bot's team the bot would be his teammate, so the bot is removed to make room.
-	// players per team in the current playlist (1 in solo, 2 duos, 4 squads, 50 in 50v50)
+	// ===========================================================================
+	// Population - squad size, bot filling before the bus, and team assignment.
+	// ===========================================================================
+	// Players per team in the current playlist (1 in solo, 2 duos, 4 squads, 50 in 50v50).
 	static int PlaylistSquadSize()
 	{
 		auto GameState = Cast<AFortGameStateAthena>(GetWorld()->GetGameState());
@@ -2466,6 +2499,9 @@ namespace Bots
 		return Humans;
 	}
 
+	// Bots hold the high team numbers and real players the low ones; the two only meet when there
+	// are more than 100 players. If a real player lands on a bot's team, the bot would be his
+	// teammate, so the bot is removed to make room.
 	static void EvictBotOnTeam(int TeamIndex, AFortPlayerStateAthena* Human)
 	{
 		if (PlaylistSquadSize() > 1)
@@ -2555,7 +2591,9 @@ namespace Bots
 				return;
 			}
 
-			NewBot->SetCanBeDamaged(Fortnite_Version < 7); // idk lol for spawn island
+			// Kept from the original spawner: pre-S7 builds needed damage enabled for
+			// the spawn island. Leave it alone without testing older seasons.
+			NewBot->SetCanBeDamaged(Fortnite_Version < 7);
 
 			static bool bSpawnedAITestPawn = false;
 
@@ -2640,6 +2678,10 @@ namespace Bots
 		}
 	}
 
+	// ===========================================================================
+	// Diagnostics - kill feed identity, death causes, performance counters.
+	// Log-only; none of this changes how the bots play.
+	// ===========================================================================
 	// Diagnostics for the kill feed: what the client could use to tell players apart (unique id bytes, both name fields).
 	static void LogPlayerIdentity(const char* Label, AFortPlayerStateAthena* State)
 	{
@@ -3441,6 +3483,10 @@ namespace Bots
 		}
 	};
 
+	// ===========================================================================
+	// Tick - the per-frame entry point (called from NetDriver.cpp). It runs
+	// Observe -> Decide -> Apply for every bot and then the shared upkeep.
+	// ===========================================================================
 	static void Tick()
 	{
 		// extreme bot-test diagnostics: kept in the code permanently, silent in normal matches
@@ -3759,15 +3805,10 @@ namespace Bots
 
 			gPerf.BrainFrame += PerfNowMs() - BrainStart;
 
-			/* bool bShouldJumpFromBus = CurrentPlayerState->IsInAircraft(); // TODO (Milxnor) add a random percent thing
-
-			if (bShouldJumpFromBus)
-			{
-				CurrentPlayer->ServerAttemptAircraftJumpHook(CurrentPlayer, FRotator());
-			} */
+			// TODO: let a few bots leave the bus early. The old ServerAttemptAircraftJumpHook
+			// call never produced a reliable jump, so it was removed; jumps are now driven by
+			// BotBrain::ShouldJump().
 		}
-
-		// AllBuildingContainers.Free();
 	}
 }
 

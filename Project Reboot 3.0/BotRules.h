@@ -5,6 +5,13 @@
 // Adapted from the design of Syndicate's BotNavigation::Progress / BotRoute::Memory /
 // CombatSkillPolicy / BotDifficulty (see README credits). The rules below are ours, but the
 // separation of "intent" from "observed progress" and the stateless difficulty gate are theirs.
+//
+// Contents (the numbered comments below are the same groupings):
+//   1-5   progress, loop detection, build height, difficulty gate, shot occlusion
+//   6-10  bounded interest, damage bearing, crest braking, ammo safety, storm timing
+//   11-16 spatial hash, combat movement, footsteps, aim alignment, incoming shots, arrival
+//   17-23 fire cadence, aim error, healing, loot scoring, storm destinations, landing, hit pressure
+//   24-25 squad allocation, posture rhythm (plus the pickup wait helper)
 
 #include <cmath>
 #include <cstdint>
@@ -55,9 +62,9 @@ namespace BotRules
 	// ---- 2. loop detection by travelled distance, not by time (Syndicate BotRoute::Memory) ----
 	struct LoopPoint { double X = 0.0, Y = 0.0, Travel = 0.0; };
 
-	//true when the bot has walked at least MinTravel since dropping a point and has now come back
-	//within Radius of it. A bot pacing in a 300u circle for 20 s is caught here, but one that is
-	//genuinely crossing a long route is not.
+	// True when the bot has walked at least MinTravel since dropping a point and has now come back
+	// within Radius of it. A bot pacing in a 300u circle for 20 s is caught here, but one that is
+	// genuinely crossing a long route is not.
 	inline bool IsLoop(const std::vector<LoopPoint>& Trail, double X, double Y, double Travel,
 		double MinTravel = 500.0, double Radius = 150.0)
 	{
@@ -480,8 +487,24 @@ namespace BotRules
 		void Reset() { Hits = 0; Until = 0.0; }
 	};
 
-	// ---- 24. squad allocator ( Syndicate Validation/team-test.cpp) ----
+	// ---- 24. squad allocator (Syndicate Validation/team-test.cpp) ----
 	// Humans and bots share one increasing team counter but never mix in the same team.
+	inline int PickTeam(bool IsBot, int SquadSize, int& NextTeam, int& HumanTeam, int& BotTeam,
+		int& HumanCount, int& BotCount)
+	{
+		int& Count = IsBot ? BotCount : HumanCount;
+		int& Team = IsBot ? BotTeam : HumanTeam;
+
+		if (Team == 0 || Count >= SquadSize)
+		{
+			Team = NextTeam++;
+			Count = 0;
+		}
+
+		++Count;
+		return Team;
+	}
+
 	// ---- 25. posture / crouch rhythm (Syndicate BotTactics::Posture + CrouchRhythm) ----
 	enum class CrouchMode { Standing, Harvest, Pickup, Healing };
 
@@ -521,24 +544,9 @@ namespace BotRules
 		void Clear() { Mode = CrouchMode::Standing; Down = false; }
 	};
 
+	// Hold still while the native pickup animation plays (Syndicate BotPlayerStyle::PickupWait).
 	inline bool PickupWait(double Now, double Started, double Hold = 1.5)
 	{
 		return Started > 0.0 && Now >= Started && Now - Started < Hold;
-	}
-
-	inline int PickTeam(bool IsBot, int SquadSize, int& NextTeam, int& HumanTeam, int& BotTeam,
-		int& HumanCount, int& BotCount)
-	{
-		int& Count = IsBot ? BotCount : HumanCount;
-		int& Team = IsBot ? BotTeam : HumanTeam;
-
-		if (Team == 0 || Count >= SquadSize)
-		{
-			Team = NextTeam++;
-			Count = 0;
-		}
-
-		++Count;
-		return Team;
 	}
 }

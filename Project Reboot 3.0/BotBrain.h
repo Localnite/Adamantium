@@ -2,10 +2,28 @@
 
 // Scripted brain for the simulated player bots (see bots.h).
 //
-// Structure: Observe() reads the engine, Decide() is pure logic (observation in, action out, no engine calls),
-// Apply() writes the engine. Keeping Decide() pure means it can be swapped for a learned policy later.
-// Movement is driven by writing the CharacterMovement velocity directly, because the bots run without a controller
+// The three-step loop, run once per bot per tick by BotBrain::Update():
+//   Observe() reads the engine into a BotObservation;
+//   Decide()  turns that observation into a BotAction. It never writes to the engine (it may still
+//             trace for line of sight), so it can be replaced by a learned policy later;
+//   Apply()   writes the action back to the engine.
+// Movement is written straight to CharacterMovement velocity: the bots have no controller
 // (bRunPhysicsWithNoController), so there is no input pipeline to feed.
+//
+// Map of this file (use the "====" banners to jump between sections):
+//   Configuration     - live tuning knobs, usually set by -BOT_* flags or Bots::TestOptions().
+//   Data types        - states, actions, observations, item/POI descriptions.
+//   Brain constants   - speeds, ranges, sight model, shared per-world state.
+//   Engine probes     - line/capsule traces, camera sampling, ability calls.
+//   Navigation        - tiled nav grid, coarse floor map, A* paths, Recast mesh fallback.
+//   Perception        - vision scans, world/container/projectile scans, hearing, session logging.
+//   Observe           - the one big engine read; fills BotObservation for one bot.
+//   Decision helpers  - goals, path following, movement, retreat, healing, unstuck logic.
+//   Combat decisions  - engage/retreat/heal/island/hit-reaction state handlers.
+//   Build plans       - ramps, cranked 90s, build queue, placement in the world.
+//   Decide / landing  - state dispatch and bus-drop choices.
+//   Apply             - combat, weapons, building and movement writes for the chosen action.
+//   Update / API      - per-bot tick and the entry points used by bots.h.
 
 #include <algorithm>
 #include <cmath>
@@ -37,6 +55,10 @@
 #include "RebootConfig.h"
 #include "BotRules.h"
 
+// ===========================================================================
+// Configuration - live tuning knobs. Most are set from -BOT_* flags in
+// Bots::TestOptions(); the defaults here are the values used in normal matches.
+// ===========================================================================
 inline bool bBotGliderVisuals = true; // set bIsSkydiving / bIsParachuteOpen on the pawn so clients see a dive and a glider
 inline double gUpdParts[4] = {};        // Update: before Observe, Observe call, after Observe
 inline std::unordered_map<int, int> gLandingCount;   // bots already heading for each POI, so a drop does not put thirty of them in one village
@@ -91,6 +113,10 @@ inline float gSkillFixed = -1.0f;
 inline bool bBotsFightBots = true;    // true: everybody on another team is a target (in solo that is everyone); false: bots only attack real players
 inline bool gBotDiag = false;        // bot-test-only diagnostics, set from Bots::TestOptions() each tick; off in normal matches
 
+// ===========================================================================
+// Data types - the state held for one bot, the action it produces and the
+// observation it decides from. No engine calls below until BotBrain::Observe().
+// ===========================================================================
 enum class EBotBrainState : uint8_t
 {
 	Idle,    // waiting (on the bus, or before the first update)
@@ -166,6 +192,9 @@ struct BotAction
 	float MaxWalkSpeed = 600.0f;
 };
 
+// All state for one bot. Conventions used throughout: distances are Unreal units
+// (roughly cm), times are seconds since the match started, angles are degrees,
+// and every "Next*"/"*Until" field is a deadline on that same clock.
 struct BotBrainState
 {
 	EBotBrainState State = EBotBrainState::Idle;
@@ -758,8 +787,6 @@ inline float MatchTempoFromWorld()
     return Left <= 10 ? 1.0f : Left <= 25 ? 0.7f : Left <= 50 ? 0.4f : 0.15f;
 }
 
-// Real S7 AthenaRangedWeapons falloff for the standard pump: 10/6/3.5/1 per pellet at
-// <=640 / <=1280 / <=1792 / <=3072, ten pellets. Used to pick the right gun for the range.
 // How far a shot carries, by weapon class (Syndicate BotAwareness::ShotLoudness). A sniper is
 // heard across the map; a pistol is not. Our old flat 4000/5000 made every gun sound the same.
 inline float GunHearingRange(const BotItemInfo& Info)
@@ -770,6 +797,8 @@ inline float GunHearingRange(const BotItemInfo& Info)
 	return 3200.0f;
 }
 
+// Real S7 AthenaRangedWeapons falloff for the standard pump: 10/6/3.5/1 per pellet at
+// <=640 / <=1280 / <=1792 / <=3072, ten pellets. Used to pick the right gun for the range.
 inline float WeaponDamageAt(const BotItemInfo& Info, float Distance)
 {
 	if (Info.Kind != EBotItemKind::Gun)
@@ -790,6 +819,10 @@ inline float WeaponDamageAt(const BotItemInfo& Info, float Distance)
 
 namespace BotBrain
 {
+	// ===========================================================================
+	// Brain constants and shared state - speeds, ranges, the sight model and
+	// everything cached once per world for all bots (chests, POIs, failed goals).
+	// ===========================================================================
 	inline constexpr float RadToDeg = 180.0f / 3.14159265358979323846f;
 	inline constexpr float DegToRad = 3.14159265358979323846f / 180.0f;
 	inline float WalkSpeed = 440.0f;   // a normal run: below this the walk animation plays
@@ -1094,10 +1127,10 @@ namespace BotBrain
 		return gItemInfo.emplace(Def, Info).first->second;
 	}
 
-	// A line trace that frees its parameter buffer (the stock wrapper in KismetSystemLibrary.h leaks one per call).
-	// Returns true when something blocks the segment. The pawn is the world context (ignored via bIgnoreSelf), and so is
-	// IgnoreExtra, which should be the pawn's held weapon: that is a separate actor attached to the pawn and would
-	// otherwise block every trace that starts inside the capsule.
+	// ===========================================================================
+	// Engine probes - line/capsule traces and camera reads. These are the only
+	// places that call into the game to ask about the world outside a bot.
+	// ===========================================================================
 	inline double PerfNow()
 	{
 		static LARGE_INTEGER Frequency = [] { LARGE_INTEGER F; QueryPerformanceFrequency(&F); return F; }();
@@ -1112,6 +1145,10 @@ namespace BotBrain
 		~TraceWholeTimer() { gTraceWhole += PerfNow() - Start; }
 	};
 
+	// A line trace that frees its parameter buffer (the stock wrapper in KismetSystemLibrary.h leaks one per call).
+	// Returns true when something blocks the segment. The pawn is the world context (ignored via bIgnoreSelf), and so is
+	// IgnoreExtra, which should be the pawn's held weapon: that is a separate actor attached to the pawn and would
+	// otherwise block every trace that starts inside the capsule.
 	inline bool TraceBlocked(AActor* Context, AActor* IgnoreExtra, const FVector& Start, const FVector& End, std::string* OutHitName = nullptr, float* OutFraction = nullptr, UObject** OutHitActor = nullptr, FVector* OutHitPoint = nullptr, std::vector<uint8_t>* OutHitBytes = nullptr)
 	{
 		TraceWholeTimer WholeTimer;
@@ -1288,7 +1325,11 @@ namespace BotBrain
 		}
 	}
 
-	// Asks the engine's navigation system for a route. Returns false when there is no navmesh or no route.
+	// ===========================================================================
+	// Navigation - the tiled walkability grid, its coarse floor map, A* path
+	// finding and the optional Recast mesh route. Everything below works on
+	// world positions; path following is in the decision helpers further down.
+	// ===========================================================================
 	// ---- our own navigation map ----
 	// This map has no navigation system (see NavProbe), so the bots keep a walkability map of their own. It is a grid of 100 unit cells, each able to
 	// hold a few floors, grown by flood fill from spots a bot really stands on (every container, and wherever a bot stands on ground the map does not
@@ -2828,6 +2869,7 @@ namespace BotBrain
 		return bFound;
 	}
 
+	// Asks the engine's navigation system for a route. Returns false when there is no navmesh or no route.
 	inline bool QueryNavPath(const FVector& Start, const FVector& End, std::vector<FVector>& Out, bool bForceMesh = false)
 	{
 		Out.clear();
@@ -3017,6 +3059,10 @@ namespace BotBrain
 		return FallDamageFor(Height) * Brain.FallBias * (1.0f + 0.12f * std::sin(X * 0.013f + Y * 0.017f));
 	}
 
+	// ===========================================================================
+	// Perception - vision scans, world/container/projectile scans, hearing and
+	// session logging. All of it feeds the BotObservation built by Observe().
+	// ===========================================================================
 	// ---- vision: what UE4 gives us without a navmesh is ray casts, so the bot "looks" with a fan of them and remembers where it has been ----
 
 	inline constexpr float VisionCell = 400.0f;
@@ -4422,6 +4468,11 @@ namespace BotBrain
 
 	inline void BeginBreak(BotBrainState& Brain, const BotObservation& Obs, AActor* Piece, int Id, const char* Why);
 
+	// ===========================================================================
+	// Observe - one engine read per bot per tick. It fills BotObservation and
+	// also updates the shared world caches and the bot's own memory (vision,
+	// obstacles, danger). Decide() below only reads the result.
+	// ===========================================================================
 	inline BotObservation Observe(BotBrainState& Brain, AFortPlayerPawnAthena* Pawn, UObject* Movement, AFortInventory* Inventory, EAthenaGamePhase Phase, float Now, int SelfTeam)
 	{
 		double ObsLast = PerfNow();
@@ -5419,7 +5470,10 @@ namespace BotBrain
 		return Obs;
 	}
 
-	// ---- decide: pure logic ----
+	// ===========================================================================
+	// Decision helpers - state transitions, goal choice, path following and the
+	// movement/unstuck routines that Decide() composes into a BotAction.
+	// ===========================================================================
 	inline void SetState(BotBrainState& Brain, EBotBrainState NewState, float Now, int Id)
 	{
 		if (Brain.State == NewState)
@@ -6970,6 +7024,10 @@ namespace BotBrain
 				Obs.Now - Brain.RoofSince, Brain.RoofTries, Edge.EdgeDist, Edge.Yaw, Edge.Drop, HopAt, Rise, Edge.LipActor ? ((UObject*)Edge.LipActor)->GetName() : std::string("no rim"));
 	}
 
+	// ===========================================================================
+	// State handlers - one function per bot state (walking, engaging, retreating,
+	// healing, waiting on the island, reacting to a hit). Decide() dispatches.
+	// ===========================================================================
 	inline void DecideWalking(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action, bool bWarmup, int Id)
 	{
 		Action.MaxWalkSpeed = SprintSpeed;
@@ -8847,8 +8905,11 @@ namespace BotBrain
 		return false;
 	}
 
-	// A wall between the bot and its enemy when it is hurt in a fight or hiding to heal.
-	// height of whatever is under (X, Y) between two heights, or -1e9 when nothing
+	// ===========================================================================
+	// Build plans - ramp runs, cranked 90s and the build queue. These only ask
+	// for pieces in a BotAction; placement itself happens down in Apply().
+	// ===========================================================================
+	// Height of whatever is under (X, Y) between two heights, or -1e9 when nothing is found.
 	inline float SurfaceZ(float X, float Y, float From, float To)
 	{
 		FVector Hit{};
@@ -9218,6 +9279,7 @@ namespace BotBrain
 	//  - a straight fight at range: skilled, aggressive bots ramp-rush (ramps with a wall at the top of each)
 	//  - being shot: a wall in the line of fire, or (the better ones) a ramp with a wall on it, which is cover and height at once
 	//  - hiding or healing with the enemy about: a wall towards where they were
+	// A wall between the bot and its enemy when it is hurt in a fight or hiding to heal.
 	inline void MaybeBuild(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action, int Id)
 	{
 		// Players build while falling over small dips too (this map keeps bots in MOVE_Falling a lot),
@@ -9338,6 +9400,153 @@ namespace BotBrain
 		}
 	}
 
+	// Opponent model: an enemy that keeps closing (or just fired) is aggressive and should be
+	// answered with cover/builds; one that keeps backing off is passive and can be pushed.
+	// Kept per current enemy, cheap.
+	inline void UpdateOpponentModel(BotBrainState& Brain, const BotObservation& Obs)
+	{
+		if (!Obs.bHasEnemy || !Obs.EnemyPawn)
+			return;
+
+		if (Brain.ModelPawn != (UObject*)Obs.EnemyPawn)
+		{
+			Brain.ModelPawn = (UObject*)Obs.EnemyPawn;
+			Brain.ModelAggression = 0.0f;
+			Brain.ModelDistPrev = Obs.EnemyDist;
+		}
+		else if (Obs.bEnemyVisible && Brain.ModelDistPrev > 0.0f)
+		{
+			if (Obs.EnemyDist < Brain.ModelDistPrev - 60.0f)
+				Brain.ModelAggression += RebootConfig::Get().Bots.ModelGain;
+			else if (Obs.EnemyDist > Brain.ModelDistPrev + 60.0f)
+				Brain.ModelAggression -= 0.06f;
+
+			Brain.ModelAggression = (std::max)(0.0f, (std::min)(1.0f, Brain.ModelAggression));
+		}
+
+		Brain.ModelDistPrev = Obs.EnemyDist;
+		Brain.ModelSeenAt = Obs.Now;
+	}
+
+	// A chest indoors has a roof over it. Once per drop, look for that roof and either land on it
+	// (a few bots, for the spectacle) or pick a clear spot beside it so the chest can be opened.
+	// RoofCheck handles getting back down from a roof.
+	inline void CheckRoofedLandingTarget(BotBrainState& Brain, const BotObservation& Obs, int Id)
+	{
+		if (Brain.bLandingChecked || Dist2D(Obs.Pos, Brain.Target) >= 3000.0f
+			|| !Brain.bHasTarget || gTracesFrame > gTraceBudget)
+			return;
+
+		Brain.bLandingChecked = true;
+
+		FVector Over{};
+		if (!TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon,
+			FVector{ Brain.Target.X, Brain.Target.Y, Brain.Target.Z + 3000.0f },
+			FVector{ Brain.Target.X, Brain.Target.Y, Brain.Target.Z - 200.0f },
+			nullptr, nullptr, nullptr, &Over)
+			|| Over.Z <= Brain.Target.Z + 250.0f)
+			return;
+
+		// Landing on a roof above a chest leaves no line to open it and the bot never gets a gun.
+		static int Logged = 0;
+
+		if (RandRange(0.0f, 1.0f) < 0.25f)
+		{
+			const FVector RoofSpot{ Brain.Target.X, Brain.Target.Y, Over.Z + 90.0f };
+
+			if (++Logged <= 20)
+				LOG_INFO(LogBots, "BotLand #{} target ({:.0f}, {:.0f}, {:.0f}) has a roof at z {:.0f}: lands on the roof", Id, Brain.Target.X, Brain.Target.Y, Brain.Target.Z, Over.Z);
+
+			Brain.Target = RoofSpot;
+			Brain.LandingTarget = RoofSpot;
+			return;
+		}
+
+		FVector BestSpot{};
+		float BestDist = 1e9f;
+		const float Spin = RandRange(0.0f, 30.0f);
+
+		for (float Reach : { 600.0f, 1000.0f, 1500.0f })
+		{
+			for (int k = 0; k < 12 && BestDist > 1e8f; ++k)
+			{
+				const float Angle = (Spin + k * 30.0f) * DegToRad;
+				const float X = Brain.Target.X + std::cos(Angle) * Reach, Y = Brain.Target.Y + std::sin(Angle) * Reach;
+				FVector Ground{};
+
+				if (!TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon,
+					FVector{ X, Y, Brain.Target.Z + 3000.0f }, FVector{ X, Y, Brain.Target.Z - 600.0f },
+					nullptr, nullptr, nullptr, &Ground))
+					continue;
+
+				if (std::fabs(Ground.Z - Brain.Target.Z) > 200.0f)
+					continue;
+
+				const float Dist = Dist2D(FVector{ X, Y, 0.0f }, Obs.Pos);
+
+				if (Dist < BestDist) { BestDist = Dist; BestSpot = FVector{ X, Y, Ground.Z + 90.0f }; }
+			}
+
+			if (BestDist < 1e8f) break;
+		}
+
+		if (BestDist < 1e8f)
+		{
+			Brain.Target = BestSpot;
+			Brain.LandingTarget = BestSpot;
+		}
+	}
+
+	// A rocket (or thrown item) is coming: pick a sideways escape once, then keep running and
+	// jumping for the duration. Returns true when the action has already been decided.
+	inline bool MaybeDodge(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action, int Id)
+	{
+		if (Obs.bProjectile && Obs.MovementMode == 1
+			&& Brain.State != EBotBrainState::Skydive && Brain.State != EBotBrainState::Glide
+			&& Brain.State != EBotBrainState::Wander)
+		{
+			if (Obs.Now >= Brain.DodgeUntil)
+			{
+				float Dx = -Obs.ProjDirY, Dy = Obs.ProjDirX;
+
+				if (RandRange(0.0f, 1.0f) < 0.5f)
+				{
+					Dx = -Dx;
+					Dy = -Dy;
+				}
+
+				Brain.DodgeDirX = Dx;
+				Brain.DodgeDirY = Dy;
+
+				static int Dodged = 0;
+
+				if (++Dodged <= 25)
+					LOG_INFO(LogBots, "BotDodge #{} sees something flying at it, {:.1f}s away, and runs sideways", Id, Obs.ProjTime);
+			}
+
+			// Keep the window open while the threat is visible.
+			Brain.DodgeUntil = Obs.Now + 1.3f;
+		}
+
+		if (Brain.DodgeUntil <= Obs.Now)
+			return false;
+
+		SteerDir(Action, Brain.DodgeDirX, Brain.DodgeDirY, SprintSpeed);
+		Action.MaxWalkSpeed = SprintSpeed;
+
+		if (Obs.Now >= Brain.NextFightJump)
+		{
+			Action.bJump = true;
+			Brain.NextFightJump = Obs.Now + 0.8f;
+		}
+
+		return true;
+	}
+
+	// ===========================================================================
+	// Decide - observation in, BotAction out. It composes the helpers above and
+	// never writes back to the engine; Apply() below does that.
+	// ===========================================================================
 	inline BotAction Decide(BotBrainState& Brain, const BotObservation& Obs, int Id)
 	{
 		BotAction Action;
@@ -9349,68 +9558,11 @@ namespace BotBrain
 			return Action;
 		}
 
-		// Opponent model: an enemy that keeps closing (or just fired) is aggressive and should be answered with
-		// cover/builds; one that keeps backing off is passive and can be pushed. Kept per current enemy, cheap.
-		if (Obs.bHasEnemy && Obs.EnemyPawn)
-		{
-			if (Brain.ModelPawn != (UObject*)Obs.EnemyPawn)
-			{
-				Brain.ModelPawn = (UObject*)Obs.EnemyPawn;
-				Brain.ModelAggression = 0.0f;
-				Brain.ModelDistPrev = Obs.EnemyDist;
-			}
-			else if (Obs.bEnemyVisible && Brain.ModelDistPrev > 0.0f)
-			{
-				if (Obs.EnemyDist < Brain.ModelDistPrev - 60.0f)
-					Brain.ModelAggression += RebootConfig::Get().Bots.ModelGain;
-				else if (Obs.EnemyDist > Brain.ModelDistPrev + 60.0f)
-					Brain.ModelAggression -= 0.06f;
-
-				Brain.ModelAggression = (std::max)(0.0f, (std::min)(1.0f, Brain.ModelAggression));
-			}
-
-			Brain.ModelDistPrev = Obs.EnemyDist;
-			Brain.ModelSeenAt = Obs.Now;
-		}
-
+		UpdateOpponentModel(Brain, Obs);
 		MaybeBreakOut(Brain, Obs, Id);
 
-		// A rocket is coming: get out of its path. Sideways, fast, with a jump, whatever else the bot was doing.
-		if (Obs.bProjectile && Obs.MovementMode == 1 && Brain.State != EBotBrainState::Skydive && Brain.State != EBotBrainState::Glide && Brain.State != EBotBrainState::Wander)
+		if (MaybeDodge(Brain, Obs, Action, Id))
 		{
-			if (Obs.Now >= Brain.DodgeUntil)
-			{
-				float Px = -Obs.ProjDirY, Py = Obs.ProjDirX;
-
-				if (RandRange(0.0f, 1.0f) < 0.5f)
-				{
-					Px = -Px;
-					Py = -Py;
-				}
-
-				Brain.DodgeDirX = Px;
-				Brain.DodgeDirY = Py;
-
-				static int Dodged = 0;
-
-				if (++Dodged <= 25)
-					LOG_INFO(LogBots, "BotDodge #{} sees something flying at it, {:.1f}s away, and runs sideways", Id, Obs.ProjTime);
-			}
-
-			Brain.DodgeUntil = Obs.Now + 1.3f;
-		}
-
-		if (Brain.DodgeUntil > Obs.Now)
-		{
-			SteerDir(Action, Brain.DodgeDirX, Brain.DodgeDirY, SprintSpeed);
-			Action.MaxWalkSpeed = SprintSpeed;
-
-			if (Obs.Now >= Brain.NextFightJump)
-			{
-				Action.bJump = true;
-				Brain.NextFightJump = Obs.Now + 0.8f;
-			}
-
 			Brain.LastDecisionPos = Obs.Pos;
 			Brain.LastDecisionTime = Obs.Now;
 			return Action;
@@ -9453,65 +9605,7 @@ namespace BotBrain
 				Brain.bHasTarget = true; // SetState clears it; keep the landing target
 			}
 
-			// A chest indoors has a roof over it: land on that roof on purpose, then drop in. RoofCheck handles getting back down.
-			if (!Brain.bLandingChecked && Distance < 3000.0f && Brain.bHasTarget && gTracesFrame <= gTraceBudget)
-			{
-				Brain.bLandingChecked = true;
-				FVector Over{};
-
-				if (TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, FVector{ Brain.Target.X, Brain.Target.Y, Brain.Target.Z + 3000.0f }, FVector{ Brain.Target.X, Brain.Target.Y, Brain.Target.Z - 200.0f }, nullptr, nullptr, nullptr, &Over)
-					&& Over.Z > Brain.Target.Z + 250.0f)
-				{
-					// A few bots land on the roof for the spectacle; most come in through the door, because landing on a
-					// roof above a chest leaves no line to open it and the bot never gets a gun.
-					static int Logged = 0;
-
-					if (RandRange(0.0f, 1.0f) < 0.25f)
-					{
-						const FVector RoofSpot{ Brain.Target.X, Brain.Target.Y, Over.Z + 90.0f };
-
-						if (++Logged <= 20)
-							LOG_INFO(LogBots, "BotLand #{} target ({:.0f}, {:.0f}, {:.0f}) has a roof at z {:.0f}: lands on the roof", Id, Brain.Target.X, Brain.Target.Y, Brain.Target.Z, Over.Z);
-
-						Brain.Target = RoofSpot;
-						Brain.LandingTarget = RoofSpot;
-					}
-					else
-					{
-						FVector BestSpot{};
-						float BestDist = 1e9f;
-						const float Spin = RandRange(0.0f, 30.0f);
-
-						for (float Reach : { 600.0f, 1000.0f, 1500.0f })
-						{
-							for (int k = 0; k < 12 && BestDist > 1e8f; ++k)
-							{
-								const float A = (Spin + k * 30.0f) * DegToRad;
-								const float X = Brain.Target.X + std::cos(A) * Reach, Y = Brain.Target.Y + std::sin(A) * Reach;
-								FVector Ground{};
-
-								if (!TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, FVector{ X, Y, Brain.Target.Z + 3000.0f }, FVector{ X, Y, Brain.Target.Z - 600.0f }, nullptr, nullptr, nullptr, &Ground))
-									continue;
-
-								if (std::fabs(Ground.Z - Brain.Target.Z) > 200.0f)
-									continue;
-
-								const float D = Dist2D(FVector{ X, Y, 0.0f }, Obs.Pos);
-
-								if (D < BestDist) { BestDist = D; BestSpot = FVector{ X, Y, Ground.Z + 90.0f }; }
-							}
-
-							if (BestDist < 1e8f) break;
-						}
-
-						if (BestDist < 1e8f)
-						{
-							Brain.Target = BestSpot;
-							Brain.LandingTarget = BestSpot;
-						}
-					}
-				}
-			}
+			CheckRoofedLandingTarget(Brain, Obs, Id);
 
 			float Speed = bGlide ? GlideHorizontal : SkydiveHorizontal;
 
@@ -9726,6 +9820,10 @@ namespace BotBrain
 
 	// ---- landing ----
 	// Pick where this bot wants to land: a POI near the bus route, spread out by the per-POI caps below.
+	// ===========================================================================
+	// Action execution - dock/bus choices, abilities, weapons, damage, building
+	// and finally Apply(), which writes the BotAction to the pawn and movement.
+	// ===========================================================================
 	inline void ChooseLanding(BotBrainState& Brain, const FVector& BusLocation, int Id, float BusYaw = 1e9f)
 	{
 		// how far a spot is from the line the bus flies along (a spot behind the bus counts as far away)
@@ -12923,6 +13021,9 @@ namespace BotBrain
 			FireShot(Brain, Pawn, PlayerState, Id);
 	}
 
+	// ===========================================================================
+	// Update / public API - the per-bot tick and the few functions bots.h calls.
+	// ===========================================================================
 	// ---- entry points used by bots.h ----
 	// What the game does to a real player as it boards the bus (Reboot's EnterAircraftHook): everything that can be dropped goes, so nothing
 	// picked up on the spawn island (weapons, wood) is carried into the match. The pickaxe and the building tools stay.
