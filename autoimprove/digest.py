@@ -458,8 +458,15 @@ def main():
         picks = max(num(farm.get("picks")), 1)
         emit(f"- farming goal: {farm.get('picks')} props picked, {farm.get('switched_while_standing')} replaced while still standing ({100 * num(farm.get('switched_while_standing')) / picks:.0f}%), "
              f"{farm.get('props_finished')} finished, {farm.get('timed_out')} timed out")
+        ends = max(num(farm.get("never_got_there")) + num(farm.get("reached_no_gain")) + num(farm.get("gains")), 1)
+        emit(f"- how farm goals ended: {farm.get('gains')} gained wood ({farm.get('wood_gained')} in total), {farm.get('reached_no_gain')} reached the prop and gained none, {farm.get('never_got_there')} never got there")
+        metrics["farm_wood_gained"] = int(num(farm.get("wood_gained")))
+        metrics["farm_never_got_there_pct"] = round(100 * num(farm.get("never_got_there")) / ends, 1)
         metrics["farm_switched_pct"] = round(100 * num(farm.get("switched_while_standing")) / picks, 1)
         metrics["farm_picks"] = int(num(farm.get("picks")))
+    fp = [raw for kv, raw in tm["sum"] if kv.get("_sub") == "farm_props"]
+    if fp:
+        emit("- farm goals by prop type (that reached the prop): " + fp[-1].split("TM sum farm_props", 1)[-1].strip())
     vehicle = last_sum("vehicle")
     if vehicle:
         emit(f"- vehicles: {vehicle.get('walks')} walks to one, {vehicle.get('boards')} boardings, {vehicle.get('abandoned')} walks given up, {vehicle.get('drive_seconds')} s driven over {vehicle.get('drive_distance')}")

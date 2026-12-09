@@ -32,6 +32,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <queue>
 #include <random>
 #include <set>
@@ -265,6 +266,10 @@ struct BotBrainState
 	float NextPanicBoxAt = 0.0f;       // cooldown so a single burst does not make a bot turtle repeatedly
 	FVector RetreatSpot{};             // a spot where the enemy cannot see the bot (Syndicate FindRetreatSpot)
 	float RetreatSpotUntil = 0.0f;
+	bool bFarmReached = false;         // the farm goal got the bot within swinging distance of its prop at least once
+	int FarmWood0 = 0, FarmWoodPeak = 0;   // wood in the bag when the goal was picked, and the most it held during the goal (building spends wood, so the end value understates what swinging gave)
+	std::string FarmPropName;          // the kind of prop (name without its number), for the per-prop-type tally
+	float FarmDist0 = 0.0f;            // how far away the prop was then
 	std::vector<std::pair<void*, float>> FarmCooldown;   // props it picked and then dropped while they still stood (until when to leave them alone)
 	float NextFightPiece = 0.0f;       // build-fight rhythm: when the next piece of this fight is due
 	int FightPieceSeq = 0, FightPieces = 0;   // ...which kind comes next (wall, ramp, ramp with walls) and how many it has put up in this fight
@@ -907,6 +912,9 @@ namespace BotBrain
 	inline constexpr float GlideDeployHeight = 4000.0f;
 	inline constexpr float JumpReach = 60000.0f; // jump once the bus is this close (horizontally) to the landing target
 	inline constexpr float MaxReach = 115000.0f; // the farthest a dive from bus height can cover (about 33s of fall at 3200 a second)
+	// Farming picks a prop while the bag holds less than this and ends the goal when it holds this much. They were 300 and 250 (iter9 raised one and not the other), so a bot
+	// with 250-299 wood picked a prop and finished the goal in the same instant, again and again: iter14's log had one bot at 251 wood picking nine props in 1.2 s.
+	inline constexpr int FarmWoodTarget = 300;
 	inline constexpr float ChestSearchRadius = 6000.0f;
 	inline constexpr float PickupSearchRadius = 2500.0f;
 	inline constexpr float EngageRange = 3000.0f;
@@ -4028,7 +4036,7 @@ namespace BotBrain
 			}
 
 			// not a truck or a house: nothing a pickaxe is going to take apart
-			if (Actor->GetResourceType() == EFortResourceType::Wood && !Actor->IsDestroyed() && Actor->GetMaxHealth() <= 1500.0f && !Contains(Lower(Actor->GetName()), "car_") && !Contains(Lower(Actor->GetName()), "truck") && !Contains(Lower(Actor->GetName()), "bus") && !Contains(Lower(Actor->GetName()), "vehicle"))
+			if (Actor->GetResourceType() == EFortResourceType::Wood && !Actor->IsDestroyed() && Actor->GetMaxHealth() <= 1500.0f && !Contains(Lower(Actor->GetName()), "car_") && !Contains(Lower(Actor->GetName()), "truck") && !Contains(Lower(Actor->GetName()), "bus") && !Contains(Lower(Actor->GetName()), "vehicle") && !Contains(Lower(Actor->GetName()), "chest"))
 				gNewHarvestables.push_back({ Actor, Actor->GetActorLocation() });
 		}
 
@@ -4618,6 +4626,8 @@ namespace BotBrain
 	inline std::vector<float> gTelAirSecs, gTelFirstGun;
 	inline int gTelVehWalks = 0, gTelVehBoards = 0, gTelVehAbandons = 0;
 	inline double gTelVehSecs = 0.0, gTelVehDist = 0.0;
+	inline std::map<std::string, std::pair<int, int>> gTelFarmByProp; // prop type -> (goals that gained wood, goals that reached it and gained none)
+	inline int gTelFarmUnreached = 0, gTelFarmNoGain = 0, gTelFarmGains = 0; inline long gTelFarmWood = 0;   // how farm goals end: never got there / got there and gained nothing / wood gained
 	inline int gTelFarmPicks = 0, gTelFarmSwitched = 0, gTelFarmDestroyed = 0, gTelFarmTimedOut = 0;   // the farming goal: picked, replaced while the prop still stood, finished, timed out
 	inline double gTelStateTime[8] = {}, gTelStateTurn[8] = {}, gTelStatePath[8] = {}, gTelStateFlagged[8] = {};
 	inline double gTelReactSum = 0.0; inline int gTelReactN = 0;
@@ -5172,7 +5182,19 @@ namespace BotBrain
 
 		if (gTelFarmPicks > 0)
 		{
-			LOG_INFO(LogBots, "TM sum farm picks={} switched_while_standing={} props_finished={} timed_out={}", gTelFarmPicks, gTelFarmSwitched, gTelFarmDestroyed, gTelFarmTimedOut);
+			LOG_INFO(LogBots, "TM sum farm picks={} switched_while_standing={} props_finished={} timed_out={} never_got_there={} reached_no_gain={} gains={} wood_gained={}", gTelFarmPicks, gTelFarmSwitched, gTelFarmDestroyed, gTelFarmTimedOut, gTelFarmUnreached, gTelFarmNoGain, gTelFarmGains, gTelFarmWood);
+		}
+
+		if (!gTelFarmByProp.empty())
+		{
+			std::vector<std::pair<std::string, std::pair<int, int>>> Props(gTelFarmByProp.begin(), gTelFarmByProp.end());
+			std::sort(Props.begin(), Props.end(), [](const auto& A, const auto& B) { return A.second.first + A.second.second > B.second.first + B.second.second; });
+			std::string List;
+
+			for (size_t i = 0; i < Props.size() && i < 8; ++i)
+				List += std::format(" {}=({} gained, {} none)", Props[i].first, Props[i].second.first, Props[i].second.second);
+
+			LOG_INFO(LogBots, "TM sum farm_props{}", List);
 		}
 
 		if (gTelVehWalks + gTelVehBoards + gTelVehAbandons > 0)
@@ -9278,12 +9300,34 @@ namespace BotBrain
 				}
 			}
 
-			const bool bDone = Brain.bBreaking ? (Obs.Now > Brain.BreakUntil) : (Obs.WoodCount >= 250 || Obs.Now - Brain.TargetPickedAt > 40.0f);
+			// A farm goal that has not got the bot to its prop within the walk it needs (plus a few seconds) is given up: the prop cannot be reached, and 40 s of walking
+			// into a railing is 40 s without wood (iter12: 778-972 farm goals a match ended on the clock against ~290 finished props).
+			if (!Brain.bBreaking)
+				Brain.FarmWoodPeak = (std::max)(Brain.FarmWoodPeak, Obs.WoodCount);
+
+			const bool bNeverGotThere = !Brain.bBreaking && !Brain.bFarmReached && Obs.Now - Brain.TargetPickedAt > 6.0f + Brain.FarmDist0 / 400.0f;
+			const bool bDone = Brain.bBreaking ? (Obs.Now > Brain.BreakUntil) : (Obs.WoodCount >= FarmWoodTarget || Obs.Now - Brain.TargetPickedAt > 40.0f || bNeverGotThere);
 
 			if (!bValid || bDone)
 			{
 				if (!Brain.bBreaking)
+				{
 					++(bValid ? gTelFarmTimedOut : gTelFarmDestroyed);
+					const int Gain = (std::max)(Obs.WoodCount, Brain.FarmWoodPeak) - Brain.FarmWood0;
+
+					if (bNeverGotThere) ++gTelFarmUnreached;
+					else if (Gain <= 0) ++gTelFarmNoGain;
+					else { ++gTelFarmGains; gTelFarmWood += Gain; }
+
+					if (!bNeverGotThere && gBotDiag)
+						++(Gain > 0 ? gTelFarmByProp[Brain.FarmPropName].first : gTelFarmByProp[Brain.FarmPropName].second);
+
+					// the first 40 are all early and happy; keep 40 more of the goals that gained nothing
+					static int FarmLogged = 0, FarmNoGainLogged = 0;
+
+					if (++FarmLogged <= 40 || (Gain <= 0 && !bNeverGotThere && ++FarmNoGainLogged <= 40))
+						LOG_INFO(LogBots, "TM farm_end t={:.1f} bot={} prop={} prop_alive={} reached={} never_got_there={} dist0={:.0f} now_dist={:.0f} secs={:.0f} wood_gain={} wood_now={}", Obs.Now, Id, Brain.FarmPropName, bValid, Brain.bFarmReached, bNeverGotThere, Brain.FarmDist0, Dist2D(Obs.Pos, Brain.Target), Obs.Now - Brain.TargetPickedAt, Gain, Obs.WoodCount);
+				}
 
 				if (bValid)
 					Brain.SkipHarvest.push_back(Prop); // took too long: leave this one
@@ -9303,6 +9347,7 @@ namespace BotBrain
 				Action.bDriveXY = false;
 				Action.bStop = true;
 				Action.bHarvest = true;
+				Brain.bFarmReached = true;
 				return;
 			}
 		}
@@ -9476,7 +9521,8 @@ namespace BotBrain
 
 			FVector PropPos{};
 			std::erase_if(Brain.FarmCooldown, [&](const std::pair<void*, float>& Cool) { return Obs.Now >= Cool.second; });
-			ABuildingSMActor* Prop = (!bWarmup && !bReady && Obs.WoodCount < 300) ? FindHarvestable(Brain, Obs.Pos, 6000.0f, &PropPos) : nullptr;
+			// 3500u, not 6000: a farming trip is a detour, and a prop 60 m away is a minute of walking that most goals never finish (iter12: three of four farm goals ended on the clock)
+			ABuildingSMActor* Prop = (!bWarmup && !bReady && Obs.WoodCount < FarmWoodTarget) ? FindHarvestable(Brain, Obs.Pos, 3500.0f, &PropPos) : nullptr;
 			FVector HuntPos{};
 			int PoiPick = -1;
 
@@ -9508,6 +9554,16 @@ namespace BotBrain
 				Brain.HarvestActor = Prop;
 				Brain.Target = FVector{ PropPos.X, PropPos.Y, Obs.Pos.Z };
 				Brain.TargetKind = EBotTarget::Harvest;
+				Brain.bFarmReached = false;
+				Brain.FarmWood0 = Obs.WoodCount;
+				Brain.FarmWoodPeak = Obs.WoodCount;
+				Brain.FarmDist0 = Dist2D(Obs.Pos, Brain.Target);
+
+				if (gBotDiag)
+				{
+					const std::string Full = Prop->GetName();
+					Brain.FarmPropName = Full.substr(0, Full.find_last_not_of("0123456789_") + 1);
+				}
 
 				static int LoggedHarvest = 0;
 
