@@ -453,6 +453,13 @@ def main():
             v = num(str(notice.get(key + "_mean", "")).rstrip("s"), -1)
             if v >= 0:
                 metrics["notice_" + key + "_mean"] = v
+    farm = last_sum("farm")
+    if farm:
+        picks = max(num(farm.get("picks")), 1)
+        emit(f"- farming goal: {farm.get('picks')} props picked, {farm.get('switched_while_standing')} replaced while still standing ({100 * num(farm.get('switched_while_standing')) / picks:.0f}%), "
+             f"{farm.get('props_finished')} finished, {farm.get('timed_out')} timed out")
+        metrics["farm_switched_pct"] = round(100 * num(farm.get("switched_while_standing")) / picks, 1)
+        metrics["farm_picks"] = int(num(farm.get("picks")))
     vehicle = last_sum("vehicle")
     if vehicle:
         emit(f"- vehicles: {vehicle.get('walks')} walks to one, {vehicle.get('boards')} boardings, {vehicle.get('abandoned')} walks given up, {vehicle.get('drive_seconds')} s driven over {vehicle.get('drive_distance')}")

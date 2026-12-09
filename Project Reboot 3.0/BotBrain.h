@@ -265,6 +265,7 @@ struct BotBrainState
 	float NextPanicBoxAt = 0.0f;       // cooldown so a single burst does not make a bot turtle repeatedly
 	FVector RetreatSpot{};             // a spot where the enemy cannot see the bot (Syndicate FindRetreatSpot)
 	float RetreatSpotUntil = 0.0f;
+	std::vector<std::pair<void*, float>> FarmCooldown;   // props it picked and then dropped while they still stood (until when to leave them alone)
 	float NextFightPiece = 0.0f;       // build-fight rhythm: when the next piece of this fight is due
 	int FightPieceSeq = 0, FightPieces = 0;   // ...which kind comes next (wall, ramp, ramp with walls) and how many it has put up in this fight
 	float NextHighGroundAt = 0.0f;     // one deliberate height grab per late-game circle
@@ -4617,6 +4618,7 @@ namespace BotBrain
 	inline std::vector<float> gTelAirSecs, gTelFirstGun;
 	inline int gTelVehWalks = 0, gTelVehBoards = 0, gTelVehAbandons = 0;
 	inline double gTelVehSecs = 0.0, gTelVehDist = 0.0;
+	inline int gTelFarmPicks = 0, gTelFarmSwitched = 0, gTelFarmDestroyed = 0, gTelFarmTimedOut = 0;   // the farming goal: picked, replaced while the prop still stood, finished, timed out
 	inline double gTelStateTime[8] = {}, gTelStateTurn[8] = {}, gTelStatePath[8] = {}, gTelStateFlagged[8] = {};
 	inline double gTelReactSum = 0.0; inline int gTelReactN = 0;
 	inline std::vector<float> gTelReactTimes;
@@ -5166,6 +5168,11 @@ namespace BotBrain
 			LOG_INFO(LogBots, "TM sum notice ahead_n={} ahead_mean={:.2f}s behind_n={} behind_mean={:.2f}s above_n={} above_mean={:.2f}s",
 				gTelNoticeN[0], gTelNoticeN[0] ? gTelNoticeSum[0] / gTelNoticeN[0] : -1.0, gTelNoticeN[1], gTelNoticeN[1] ? gTelNoticeSum[1] / gTelNoticeN[1] : -1.0,
 				gTelNoticeN[2], gTelNoticeN[2] ? gTelNoticeSum[2] / gTelNoticeN[2] : -1.0);
+		}
+
+		if (gTelFarmPicks > 0)
+		{
+			LOG_INFO(LogBots, "TM sum farm picks={} switched_while_standing={} props_finished={} timed_out={}", gTelFarmPicks, gTelFarmSwitched, gTelFarmDestroyed, gTelFarmTimedOut);
 		}
 
 		if (gTelVehWalks + gTelVehBoards + gTelVehAbandons > 0)
@@ -8086,6 +8093,17 @@ namespace BotBrain
 			if (std::find(Brain.SkipHarvest.begin(), Brain.SkipHarvest.end(), (void*)Candidate.Actor) != Brain.SkipHarvest.end())
 				continue;
 
+			bool bCooling = false;
+
+			for (const auto& Cool : Brain.FarmCooldown)
+			{
+				if (Cool.first == (void*)Candidate.Actor)
+					bCooling = true; // (expired entries are removed where the bot picks a prop)
+			}
+
+			if (bCooling)
+				continue;
+
 			// Only after the liveness check: the candidate can have been freed since gHarvestables was built, and GetName() on it faults.
 			if (!IsLiveBuilding(Candidate.Actor) || Candidate.Actor->IsDestroyed())
 				continue;
@@ -9264,6 +9282,9 @@ namespace BotBrain
 
 			if (!bValid || bDone)
 			{
+				if (!Brain.bBreaking)
+					++(bValid ? gTelFarmTimedOut : gTelFarmDestroyed);
+
 				if (bValid)
 					Brain.SkipHarvest.push_back(Prop); // took too long: leave this one
 
@@ -9454,6 +9475,7 @@ namespace BotBrain
 				ChestIndex = -1;
 
 			FVector PropPos{};
+			std::erase_if(Brain.FarmCooldown, [&](const std::pair<void*, float>& Cool) { return Obs.Now >= Cool.second; });
 			ABuildingSMActor* Prop = (!bWarmup && !bReady && Obs.WoodCount < 300) ? FindHarvestable(Brain, Obs.Pos, 6000.0f, &PropPos) : nullptr;
 			FVector HuntPos{};
 			int PoiPick = -1;
@@ -9473,6 +9495,16 @@ namespace BotBrain
 			}
 			else if (Prop)
 			{
+				// Goal churn on the farming goal (the movement detector's THRASH/PACE on target kind 7 went from ~75 to ~130 flags in iter11): a prop that was picked and then
+				// replaced while it still stood (it could not be reached, or something else took the goal) is left alone for 25 s instead of being the nearest one again.
+				++gTelFarmPicks;
+
+				if (Brain.HarvestActor && Brain.HarvestActor != (AActor*)Prop && IsLiveBuilding(Brain.HarvestActor) && !((ABuildingSMActor*)Brain.HarvestActor)->IsDestroyed())
+				{
+					Brain.FarmCooldown.push_back({ (void*)Brain.HarvestActor, Obs.Now + 25.0f });
+					++gTelFarmSwitched;
+				}
+
 				Brain.HarvestActor = Prop;
 				Brain.Target = FVector{ PropPos.X, PropPos.Y, Obs.Pos.Z };
 				Brain.TargetKind = EBotTarget::Harvest;
