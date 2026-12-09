@@ -16,6 +16,36 @@ import sys
 
 LINE = re.compile(r"^\[(\d+)/(\d+)/(\d+)-(\d+):(\d+):(\d+)\] (\w+): (\w+): (.*)$")
 KV = re.compile(r"(\w+)=(\([^)]*\)|\S+)")
+PERF = re.compile(r"BotPerf: (\d+) bots, ([\d.]+) frames/s, longest gap between frames (\d+) ms; bot code per frame avg ([\d.]+) ms max ([\d.]+) ms")
+# EDeathCause values seen in the logs (the DLL prints the enum at start)
+DEATH_CAUSE = {0: "storm", 1: "fall", 8: "melee", 23: "vehicle", 24: "shopping cart", 26: "quad crash", 31: "environment", 17: "DBNO timeout"}
+
+# What "good" looks like. Provisional ranges taken from the project goals in the skill (SKILL.md) and the iterations so far; change them when the goals change.
+# kind "range": lo..hi is good; "max": value must stay at or under hi; "min": at or over lo.
+TARGETS = {
+    "react_median": ("range", 0.3, 0.8, "reaction (armed bots), s"),
+    "fight_median_s": ("range", 9, 20, "fight length (median), s; real players ~12"),
+    "fight_builds_5plus_pct": ("min", 15, None, "fights that placed 5+ pieces %"),
+    "fight_gunless_pct": ("max", None, 35, "fights that started without a gun %"),
+    "gun_fight_closest_median": ("max", None, 450, "closest approach in a gun fight (median), u; real players ~230"),
+    "fight_with_mats_pct": ("min", 60, None, "fights that started with 40+ materials %"),
+    "react_p90": ("max", None, 2.0, "reaction p90, s"),
+    "noreact": ("max", None, 5, "armed bots that never fired at a visible enemy"),
+    "fight_hit_pct": ("range", 15, 35, "gun-fight hit rate %"),
+    "gun_share_4min_pct": ("min", 40, None, "bots holding a gun at 4 min %"),
+    "lowhp_events": ("max", None, 150, "low-health events"),
+    "move_flags": ("max", None, 300, "odd-movement flags"),
+    "deaths_pickaxe_pct": ("max", None, 35, "deaths by pickaxe % (late game over kills)"),
+    "deaths_storm_pct": ("max", None, 8, "deaths by storm %"),
+    "deaths_fall_pct": ("max", None, 4, "deaths by fall %"),
+    "first_gun_median": ("max", None, 90, "seconds from landing to first gun"),
+    "notice_ahead_mean": ("max", None, 1.0, "seconds to notice somebody ahead"),
+    "notice_behind_mean": ("max", None, 3.0, "seconds to notice somebody behind"),
+    "notice_above_mean": ("max", None, 1.5, "seconds to notice somebody above"),
+    "perf_bot_ms_avg": ("max", None, 10.0, "bot code per frame, ms (median)"),
+    "perf_fps_median": ("min", 15, None, "server frames per second (median)"),
+    "storm_seconds_per_bot": ("max", None, 6.0, "seconds a bot spent in the storm"),
+}
 
 
 def wall(m):
@@ -93,6 +123,18 @@ def main():
                     left_curve.append((int(mm.group(1)), int(mm.group(3))))
             elif text.startswith("BotReport: death"):
                 other["death"].append(parse_kv(text) | {"_raw": text})
+            elif text.startswith("BotStormStuck #"):
+                other["stormstuck"].append(text)
+            elif text.startswith("BotUnstick #"):
+                other["unstick"].append(text)
+            elif "late drop" in text and "did not take" in text:
+                other["latedrop_fail"].append(text)
+            elif text.startswith("BotReport: killing blow"):
+                other["blow"].append(parse_kv(text))
+            elif text.startswith("BotPerf: "):
+                pm = PERF.match(text)
+                if pm:
+                    other["perf"].append([float(x) for x in pm.groups()])
             elif text.startswith("BotStats"):
                 other["stats"].append(text)
             elif "CRASHLOG" in text:
@@ -120,6 +162,11 @@ def main():
         emit("- players left over time (s into match: n): " + ", ".join(f"{a}:{b}" for a, b in dict.fromkeys(marks)))
     for c in crashes[:3]:
         emit(f"- CRASH: {c}")
+    if left_curve:
+        for mark in (125, 245, 485, 725, 965):
+            at = min(left_curve, key=lambda x: abs(x[0] - mark))
+            if abs(at[0] - mark) <= 60:
+                metrics[f"left_at_{mark}"] = at[1]
 
     # ---- reaction ----
     reacts = [num(kv.get("latency")) for kv, _ in tm["react"]]
@@ -209,6 +256,21 @@ def main():
         metrics["fight_hit_pct"] = round(hit_gun, 1)
         metrics["fight_builds_median"] = median(builds)
         metrics["fight_median_s"] = round(median(durs), 2)
+
+        # build fights and fight distance (what the user sees: "no high-energy build fights"). The replays of real players (autoimprove/replay, fights.csv)
+        # give: fights last ~12 s, the closest approach is ~230u (2.3 m); a build-fight footprint (somebody climbing 5 m+) in ~22% of fights.
+        metrics["fight_gunless_pct"] = round(100 * gunless / len(fights), 1)
+        metrics["fight_builds_5plus_pct"] = round(100 * sum(1 for b in builds if b >= 5) / len(builds), 1)
+        metrics["fight_builds_any_pct"] = round(100 * sum(1 for b in builds if b >= 1) / len(builds), 1)
+        gun_close = [num(kv.get("dist", "0->0").partition("->")[2]) for kv in (k for k, _ in fights) if kv.get("gun") == "true" and num(kv.get("melee")) == 0 and num(kv.get("dist", "0->0").partition("->")[2]) > 0]
+        if gun_close:
+            metrics["gun_fight_closest_median"] = round(median(gun_close))
+        mats = [num(kv.get("mats")) for kv, _ in fights if "mats" in kv]
+        if mats:
+            metrics["fight_start_mats_median"] = round(median(mats))
+            metrics["fight_with_mats_pct"] = round(100 * sum(1 for m in mats if m >= 40) / len(mats), 1)
+        emit(f"- build fights: {metrics['fight_builds_any_pct']}% of fights placed a piece, {metrics['fight_builds_5plus_pct']}% placed 5 or more; gun fights come within {metrics.get('gun_fight_closest_median', '?')}u at the closest (median); "
+             + (f"median materials at the start of a fight {metrics['fight_start_mats_median']}, {metrics['fight_with_mats_pct']}% started with 40+ (a ramp needs 10)" if mats else "materials at fight start not logged"))
     else:
         emit("- none logged")
 
@@ -321,12 +383,131 @@ def main():
     emit(f"- {len(deaths)} deaths: " + ", ".join(f"{k} {v}" for k, v in how.items()))
     metrics["deaths"] = len(deaths)
 
+    # by cause: a kill with the pickaxe / a gun comes from "death" lines with a weapon; the environment (storm, fall, quad) comes from "killing blow" lines
+    # that carry an EDeathCause number (the same victim can show up in both, so count each victim once)
+    cause = collections.Counter()
+    seen_victims = set()
+    for d in deaths:
+        victim = d.get("victim", "?")
+        seen_victims.add(victim)
+        weapon = d.get("weapon", "").strip("'")
+        if "pickaxe" in weapon or "harvest" in weapon:
+            cause["pickaxe"] += 1
+        elif weapon:
+            cause["gun"] += 1
+        else:
+            code = int(num(d.get("cause"), -1))
+            cause[DEATH_CAUSE.get(code, f"cause {code}") if code >= 0 else "engine/other"] += 1
+    for b in other["blow"]:
+        victim = b.get("victim", "?")
+        if victim in seen_victims or b.get("killer") != "nobody":
+            continue
+        seen_victims.add(victim)
+        code = int(num(b.get("cause"), -1))
+        cause[DEATH_CAUSE.get(code, f"cause {code}")] += 1
+    total_deaths = max(sum(cause.values()), 1)
+    emit("- by cause: " + ", ".join(f"{k} {v}" for k, v in cause.most_common()))
+    metrics["deaths_pickaxe_pct"] = round(100.0 * cause["pickaxe"] / total_deaths, 1)
+    metrics["deaths_storm_pct"] = round(100.0 * cause["storm"] / total_deaths, 1)
+    metrics["deaths_fall_pct"] = round(100.0 * cause["fall"] / total_deaths, 1)
+    metrics["deaths_vehicle"] = cause["quad crash"] + cause["vehicle"] + cause["shopping cart"]
+
+    # what the bot was doing when it died (TM death)
+    td = [kv for kv, _ in tm["death"]]
+    if td:
+        states = collections.Counter(kv.get("state", "?") for kv in td)
+        emit(f"- state at death (n={len(td)}): " + ", ".join(f"{k} {v}" for k, v in states.most_common()))
+        emit(f"- died in the storm {sum(1 for kv in td if kv.get('storm') == 'true')}, while airborne {sum(1 for kv in td if kv.get('air') == 'true')}, "
+             f"with no gun {sum(1 for kv in td if kv.get('gun') == 'false')}, with a heal item {sum(1 for kv in td if num(kv.get('heal_items')) > 0)}")
+        landed = [num(kv.get("landed_ago")) for kv in td if num(kv.get("landed_ago"), -1) >= 0]
+        if landed:
+            early = sum(1 for x in landed if x < 60)
+            emit(f"- died within 60 s of landing: {early} of {len(landed)} (median time since landing {median(landed):.0f} s)")
+            metrics["deaths_within_60s_of_landing"] = early
+
+    # ---- storm, landing, noticing, vehicles (TM sum ...) ----
+    def last_sum(sub):
+        found = [kv for kv, raw in tm["sum"] if kv.get("_sub") == sub]
+        return found[-1] if found else None
+
+    emit()
+    emit("## Storm, landing, noticing, vehicles")
+    storm = last_sum("storm")
+    if storm:
+        alive_est = max(num(((last_sum("loadout") or {}).get("alive")), 1), 1)
+        per_bot = num(storm.get("storm_seconds_total")) / 99.0
+        emit(f"- storm: {num(storm.get('storm_seconds_total')):.0f} bot-seconds in the storm in total ({per_bot:.1f} s per bot over 99 bots), {storm.get('bots_in_storm')} in it at the last sample")
+        metrics["storm_seconds_per_bot"] = round(per_bot, 2)
+    for kv, raw in tm["storm"][:6]:
+        emit(f"  - {raw.split('TM ', 1)[-1]}")
+    landing = last_sum("landing")
+    if landing:
+        emit(f"- landing: {landing.get('landed')} landed, median air time {landing.get('air_median')}, first gun for {landing.get('first_gun_n')} bots, median {landing.get('first_gun_median')} after landing")
+        fg = num(str(landing.get("first_gun_median", "")).rstrip("s"), -1)
+        if fg >= 0:
+            metrics["first_gun_median"] = fg
+    notice = last_sum("notice")
+    if notice:
+        emit(f"- noticing: ahead {notice.get('ahead_n')} (mean {notice.get('ahead_mean')}), behind {notice.get('behind_n')} (mean {notice.get('behind_mean')}), above {notice.get('above_n')} (mean {notice.get('above_mean')})")
+        for key in ("ahead", "behind", "above"):
+            v = num(str(notice.get(key + "_mean", "")).rstrip("s"), -1)
+            if v >= 0:
+                metrics["notice_" + key + "_mean"] = v
+    vehicle = last_sum("vehicle")
+    if vehicle:
+        emit(f"- vehicles: {vehicle.get('walks')} walks to one, {vehicle.get('boards')} boardings, {vehicle.get('abandoned')} walks given up, {vehicle.get('drive_seconds')} s driven over {vehicle.get('drive_distance')}")
+        metrics["vehicle_boards"] = int(num(vehicle.get("boards")))
+        metrics["vehicle_abandoned"] = int(num(vehicle.get("abandoned")))
+    else:
+        emit("- vehicles: no vehicle activity logged")
+
+    emit(f"- storm rescue: {len(other['stormstuck'])} 'no progress towards the circle' escalations, {len(other['unstick'])} BotUnstick events "
+         f"({sum(1 for u in other['unstick'] if 'put down' in u)} put down on open ground), {len(tm['snapshot'])} storm snapshots written (see runs/<iter>/snapshots, drawn by snap.py), "
+         f"{len(other['latedrop_fail'])} late drops the engine refused")
+    metrics["storm_stuck_escalations"] = len(other["stormstuck"])
+    metrics["late_drop_failures"] = len(other["latedrop_fail"])
+
+    # ---- server performance (BotPerf lines) ----
+    perf = other["perf"]
+    emit()
+    emit("## Server performance (BotPerf, one line a minute)")
+    if perf:
+        fps = [p[1] for p in perf]
+        bot_ms = [p[3] for p in perf]
+        gaps = [p[2] for p in perf]
+        worst = [p[4] for p in perf]
+        emit(f"- frames/s: median {median(fps):.1f}, worst {min(fps):.1f}; longest gap between frames {max(gaps):.0f} ms (median {median(gaps):.0f} ms)")
+        emit(f"- bot code per frame: median avg {median(bot_ms):.1f} ms, worst single frame {max(worst):.0f} ms")
+        metrics["perf_fps_median"] = round(median(fps), 1)
+        metrics["perf_bot_ms_avg"] = round(median(bot_ms), 1)
+        metrics["perf_longest_gap_ms"] = int(max(gaps))
+    else:
+        emit("- no BotPerf lines")
+
     # ---- stuck ----
     structs = other["struggle"]
     freed = sum(1 for s in structs if "StruggleResult" in s and "got free" in s)
     emit()
     emit(f"## Stuck: {sum(1 for s in structs if s.startswith('Struggle #') or s.startswith('BotStruggle #'))} struggles, {freed} freed")
     metrics["struggles"] = sum(1 for s in structs if s.startswith("Struggle #") or s.startswith("BotStruggle #"))
+
+    # ---- targets ----
+    emit()
+    emit("## Targets (provisional ranges, see TARGETS in digest.py)")
+    met = 0
+    judged = 0
+    for key, (kind, lo, hi, label) in TARGETS.items():
+        if key not in metrics:
+            continue
+        v = metrics[key]
+        ok = (kind == "range" and lo <= v <= hi) or (kind == "max" and v <= hi) or (kind == "min" and v >= lo)
+        judged += 1
+        met += 1 if ok else 0
+        goal = f"{lo}-{hi}" if kind == "range" else (f"<= {hi}" if kind == "max" else f">= {lo}")
+        emit(f"- [{'ok ' if ok else 'MISS'}] {label}: {v} (target {goal})")
+    emit(f"- {met} of {judged} targets met")
+    metrics["targets_met"] = met
+    metrics["targets_judged"] = judged
 
     # ---- compare ----
     if args.prev:

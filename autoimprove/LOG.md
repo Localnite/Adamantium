@@ -48,3 +48,75 @@ Worries (one match each, noisy): players left at 125 s: iter1 40, iter2 41, iter
 (the door-retry cap may be striking chests too early); pickaxe kills back to 56 of 97 deaths. Run two matches per change before trusting a difference of this size.
 Open ideas: give wall-breaking its own goal kind (PACE/THRASH on 'Harvest' are mostly breaks); heal supply (94% of low-health events have no healing item); nav grid says
 "unreachable" for ~39% of queries (NavMaxDrop 1000, small closed components; needs a nav cache rebuild); roof-top chests; early-game survival.
+
+## iter6 (two matches, iter6a 1277 s and iter6b 1137 s, no crash) -- first run of the build with the loot / sight / above-enemy / vehicle changes (commit 2cd5c91) and the new telemetry
+New digest sections work on a live log: deaths by cause, TM death context, storm, landing, noticing, vehicles, BotPerf, targets table; run_series.sh + compare.py (noise).
+(First attempt at iter6a failed: a Fortnite client was open, the second instance never started, and the stale reboot.log was digested. run_match.sh now fails after 4 min with
+"never started" and never copies a log older than the run.)
+Against iter5 (single run, so "outside noise" only means both new runs lie outside that one value): players left at 125/245/485 s 33/21/13 -> 47-58 / 37-49 / 24-28 (better, and back in
+iter1-4's range, so iter5 was the low outlier); gun share at 4 min 38% -> 22% / 16%; armed-never-fired 4 -> 18 / 31; struggles 158 -> 358 / 484; move flags 415 -> 593 / 630;
+storm deaths 14-15% (target 8%), pickaxe deaths 54-67%; notice time ahead 2.1-2.5 s, behind 2.0 s, above 4.6-5.1 s; vehicles: 6 walks, 3 boardings, 2 given up, 52 s driven.
+Analyst 5 (Haiku), checked in the code/log: (1) ammo boxes are ~48% of chest goals (654 of ~1100: Tiered_Short_Ammo_3_Parent 464, Tiered_Ammo_Athena 190) and hold ammo only;
+(2) TM noreact had no shootable gate (30 of 35 lines had shootable=false), so the "31" was inflated about six times; (3) the notice clock started when the enemy was first looked at
+(hidden or not), so the above-time is overstated; (4) an unarmed bot engages at 700u unprovoked, and 87 of 98 deaths had no gun (54 in Engage, half within 60 s of landing).
+Not changed (not verified): the analyst's claim that storm-walk goals (target kind 2) cause most struggles and PACE/THRASH (847 of ~1600 blocked events are kind 2); look at the
+storm re-pick (bStale) and the route past walls next. Struggles rose partly because more bots live longer: judge per alive-second.
+Changes for iter7: ammo boxes are no longer chest goals (they stay in the POI counts); unarmed engage range 700 -> 450u; TM noreact needs 0.8 s of a shootable line; the notice clock starts
+when the enemy first becomes visible. Expect: gun share and chests-that-give-guns up, noreact down to single digits, notice times lower and above-time closer to ahead-time, pickaxe deaths and
+deaths within 60 s of landing down. Open: storm-walk struggles, storm deaths (15%), a floor-pickup kind histogram (is floor gun supply really 1-10, or misclassified?).
+
+## iter7 (two matches, iter7a 997 s, iter7b 1136 s, no crash) -- iter6's four fixes + the storm work (first half): ammo boxes out of the chest goals, unarmed engage 700 -> 450u, noreact needs a shootable line, notice clock from first sight; storm rule v1 (no progress towards the circle -> ladder up a step), late-drop retry, storm snapshots (reboot_snapshots/ -> snap.py PNGs)
+Against iter6 (two matches each, so the verdicts are real): storm deaths 15.3% / 15.3% -> 11.2% / 8.2% (outside noise), storm seconds per bot 6.7 -> 3.8, struggles 421 -> 302, move flags 612 -> 543, targets met 6.5 -> 10 of 17,
+noreact 24 -> 4 and notice times ahead / behind / above 2.3 / 2.0 / 4.9 s -> 0.23 / 0.26 / 0.41 s (these two are the metric fixes, not behaviour), first gun after landing 28 -> 16.5 s.
+Not better: survival marks slightly lower but inside the noise (players left at 125/245/485 s 48/35/20 against 52/43/26), gun share at 4 min still 14-17%, 87 of 98 die without a gun, pickaxe deaths 55-65%.
+Chests opened fell 36 -> 20 because ammo boxes no longer count (they were about half of the "opened" number): the number of gun chests opened is unknown; add a TM line per opened container kind.
+Storm snapshots (14 of them) show the storm deaths are bots physically wedged: 31 of 32 rays blocked within ~50u at all heights in the Diner roof pockets (BrickSimple_AAA_SolidWall, Factory_QuarterWall_Curved, IND_Rusty_Catwalk_Stair), hedge walls in the Bunker maze, a shop counter
+(Commerce_Counter01), a tunnel (Factory_Wall / PowerTransformer, bot died in Retreat with no trail), and some slow winding walks over terrain (path 55000, net 11000: not stuck, just far away).
+Bug found from the log: "BotStormStuck ... ladder to stage 2" repeated for the same bots and never reached stage 3 (the put-down): the stage was worked out from StuckStage, which MaybeUnstick zeroes whenever the bot moves 700u. Fixed after iter7: the storm rule has its own StormStage (0 drop-off escape,
+1 put down nearby, 2+ put down 2500-6000u away in the direction of the circle, TraceBlocked from 3000 above, standing room checked, only when no human is within 6000u).
+Changes for iter8: StormStage as above. Expect: storm deaths down again (target 8% or less), BotStormStuck lines showing "is put down ... closer to the circle", fewer snapshots in the Diner.
+Open: the nearby put-down in the Diner lands on more Diner; gun supply (is it the chests, the drops, or the bots?); an opened-container-kind TM line; vehicle seating.
+
+## iter8 (two matches, 1207 s and 1227 s, no crash) -- iter7 + StormStage (the storm rule's own persistent stage, long put-down towards the circle)
+Storm deaths 15.3 / 15.3 (iter6) -> 11.2 / 8.2 (iter7) -> 8.2 / 6.2 (iter8): the target of 8% is met in both matches, the iter7 -> iter8 step is inside the noise but the trend is steady. The long put-down fires
+("is put down 6000u away ... closer to the circle", 16 times); BotUnstick events 6 -> 16. Gun share at 4 min 15% -> 29% (outside noise; ammo boxes out of the chest goals is the likeliest cause), first gun after landing 16.5 -> 21 s.
+Survival marks, struggles, move flags: inside the noise. Open: iter8b had 48 refused late drops (iter8a 0, iter7 2-3): ~10 bots tried 5 times each; check whether they ended up on the spawn island; the retry gives up after 5.
+
+## Fight work (planned after iter8; evidence from the user's own replays, autoimprove/replay/)
+Replays (25 of 57 parse: the reader cannot decode the 2018-mid-2019 ones; ReplayStats reads positions and eliminations, not building pieces): 63 fights with usable positions of both players (55 human vs human).
+Real fights: ~12 s, closest approach ~230u (p90 1100u), the killer gains ~2 m of height in the median fight and 6.5 m at p90, 22% of fights carry a build-fight footprint (5 m+ climb with continuous vertical movement).
+Bots (iter7/8, 541 fights): median 8 s, with a gun the closest approach is 568u, median 4 shots and 1 hit, 74% of fights place no piece, 3% place 5+; and avg_mats was 2 at 90 s and 60-145 later (bots rarely had wood to build with).
+Causes found in the code: gun-fight preferred range min(1500, HeldRange*0.5) = 15 m for most guns; build rules fire every 2.5-9 s (wall) and 6-12 s (ramp plan), wood gates 20-40, enemy must be > 350u; farming only below 150 wood and only when nothing else is on the list;
+"ready to hunt" after 360 s regardless of wood.
+iter9 changes: preferred range min(1000, HeldRange*0.4), *0.75 with 60+ wood (sniper 1500, shotgun 500 as before); build-fight rhythm in MaybeBuild (enemy visible 120-1100u, a piece every 0.8-1.8 s: wall / ramp / ramp+walls, a wall right after being hit, up to 30 pieces a fight, same height cap);
+farm up to 300 wood (was 150) and "ready" needs 200 wood (or 600 s on the ground); TM fight logs mats= at the start. Digest: build-fight section (builds any/5+, closest approach, mats) and targets (5+ pieces >= 15%, closest <= 450u, fight length 9-20 s, 60% of fights start with 40+ mats).
+
+## iter9 (two matches, 1127 s and 1227 s, no crash) -- fight changes: build-fight rhythm, preferred range min(1000, HeldRange*0.4) / *0.75 with wood, farm to 300, "ready" needs 200 wood
+Against iter8 (2 matches each): closest approach in gun fights 597 -> 570-590u, fights with 5+ pieces 5% -> 6-8.5%, fight length 8.2 s unchanged, median materials at the start of a fight 6-12: the headline fight numbers barely moved.
+Split by what the bot had (318 fights): gun and 60+ wood (71 fights): rhythm works, 3.5 pieces on average, 30% with 5+, 7% with 10+, closest approach 457u; gun and under 20 wood (67 fights, 42% of armed fights): 0 pieces, 606u;
+no gun (160 fights = half of all fights): 159u closest (a melee brawl), 0-1 pieces. Only 22% of fights have both a gun and wood. Fights start late-ish (median 215 s after the bus) but with a median of 8 wood.
+Other: pickaxe deaths 62 -> 52% (better), survival at 485 s 18.5 -> 21 (outside noise), gun share 29 -> 32%, chests opened 23 -> 31; struggles 274 -> 388 (worse), storm deaths 7% -> 14.4% (both matches): the storm deaths are now mostly late circles
+(t > 1000 s, 10 damage/s, bots at 1-26 hp or even 100 hp dying within seconds) of bots that survive longer, not trapped bots: judge by BotStormStuck lines and snapshots, not by the percentage alone.
+iter10 changes: farm first (an armed bot under 120 wood with a prop within 1500u, 40+ s after landing, swings before heading for the next chest); preferred range *0.55 (was *0.75) with 60+ wood.
+Expect: median wood at fight start up, share of armed fights with 40+ wood up, 5+ piece fights up (target 15%), closest approach down (target 450u). Watch: struggles (farming means more props to break), pickaxe deaths.
+
+## iter10 (two matches, 1238 s and 1237 s, no crash) -- farm first (armed bot under 120 wood, prop within 1500u, 40+ s after landing) + preferred range *0.55 with wood
+Against iter9: armed fights starting with under 20 wood 67 -> 35 (farm-first works for armed bots), fights starting with 40+ wood 33% -> 37% (outside noise, small), low-health events 224 -> 188, move flags 584 -> 523, storm deaths 14.4% -> 11.8%.
+Within noise: 5+ piece fights 7.3% -> 7.4%, closest approach in gun fights 580 -> 560u, fight length 8.2 -> 8.8 s, struggles 388 -> 416, pickaxe deaths 52 -> 58%. Survival at 125/245 s slightly lower (54 -> 47, 39 -> 35), at 485 s equal or better.
+Split (285 fights): gun and 60+ wood 62 fights, 3.1 pieces on average, 32% with 5+; gun and under 20 wood 35; NO GUN 167 fights (59% of all fights): closest approach 148u, 0.3 pieces. The build-fight rhythm only reaches the 22% of fights where the bot has both a gun and wood;
+the biggest share of fights is still an unarmed pickaxe brawl.
+Conclusion: tuning ranges and cadences has reached what it can do; the structural levers left are (1) fewer gunless fights (an unarmed bot should avoid or hide from armed enemies, and get armed first), (2) letting the build rhythm run with a pickaxe too when there is wood (the 26 fights of iter9 with
+wood and no gun placed 1.1 pieces on average), (3) a way to look at the fights: only a human watching can say whether they feel better; the numbers can only say they got closer and more build-heavy.
+
+## iter11 plan -- fewer gunless fights (the user's #1 after iter10)
+Baseline: 59-71% of fights start without a gun (iter10a 70.6%: 101 of 143), 87 of 98 bots die without a gun. Cause in the code: ShouldFlee refused a pickaxe-vs-gun fight only until the bot had been shot (HurtAt > 12 s), and being shot is how most of these start;
+unarmed-vs-unarmed engaged at 450u. Changes: an unarmed bot flees (Retreat: run, build cover) from an enemy holding a gun at any range over 250u, shot or not; unarmed vs unarmed engages only within 300u (was 450). New digest metric/target fight_gunless_pct (<= 35%).
+Expect: gunless fights down (target 35%), pickaxe deaths down, survival at 125/245 s up, chests opened / gun share up (bots keep looting instead of brawling). Watch: bots shot while fleeing (low-health events), Retreat-state oddities (pacing), struggles.
+
+## iter11 (two matches, 1247 s and 1257 s, no crash) -- fewer gunless fights: an unarmed bot flees an armed enemy at any range over 250u (shot or not); unarmed vs unarmed engages only within 300u
+Against iter10: the best survival so far. Players left at 125/245/485/725/965 s 47/35/23/12/4 -> 58/42/32/17/6 (all but the last outside noise; iter4's 52/39/24/11 was the old best). Fights starting without a gun 59% -> 39% (167 of 285 -> 146 of 372), armed fights 118 -> 226,
+deaths within 60 s of landing 48% -> 40%, pickaxe deaths 58% -> 47%, chests opened 23 -> 33, gun share at 4 min 27% -> 34%, fights that placed any piece 30% -> 38%, median wood at fight start 10 -> 25: all in the right direction.
+Worse: odd-movement flags 523 -> 735 and struggles 416 -> 601 (both outside noise), bot code per frame 1.6 -> 2.7 ms (fine), gun-fight hit rate 20 -> 17%, noreact 16 -> 24, fall deaths 0.5 -> 3.6%. Storm deaths 14.4% (late circles, see iter9).
+The flag increase is Ground / target kind 7 (Harvest: farming and wall-breaking): PACE 75 -> 138, THRASH 77 -> 122; Retreat jitter 37 -> ~45. More bots survive and farm (iter10's farm-first), and kind 7 flags are partly wall-breaking (known artifact), but THRASH with goal_flips 4 in 8 s
+suggests the harvest goal flips between props: give farming a committed target (stay on one prop until it is gone or 10 s pass) and a goal kind of its own for wall-breaking. Not done yet.
+Fights per se: closest approach in gun fights still ~560u (target 450), 5+ piece fights 8% (target 15%), median fight 8.2 s. Fall deaths: check the Retreat state running off ledges.

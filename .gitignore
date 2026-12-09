@@ -390,3 +390,6 @@ Build/
 # autoimprove loop output (match logs, launcher output)
 autoimprove/runs/
 autoimprove/*.out
+autoimprove/*.series
+autoimprove/replay/bin/
+autoimprove/replay/obj/

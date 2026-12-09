@@ -663,6 +663,7 @@ public:
 	BotBrainState Brain;
 	float JumpAtTime = -1.0f; // when (in game seconds) to leave the bus; -1 = not scheduled yet
 	bool bJumpedFromBus = false;
+	int LateDropTries = 0;   // late drops the engine refused (see the late drop below)
 	FVector LastLoggedLocation;
 	float DiagLastHealth = -1.0f; // 1.x death-freeze diagnostics (Bots::DeathDiag*)
 
@@ -3889,7 +3890,18 @@ namespace Bots
 				PlayerBot.bJumpedFromBus = true;
 
 				const FVector Drop = BotBrain::PickLateDropLocation(PlayerBot.Brain, FVector(), PlayerBot.Id);
-				CurrentPawn->TeleportTo(Drop, FRotator());
+				const bool bTeleported = CurrentPawn->TeleportTo(Drop, FRotator());
+				const FVector Placed = CurrentPawn->GetActorLocation();
+
+				// TeleportTo can be refused (and its answer was never looked at): the bot then "landed" a second later where it stood, on the spawn island,
+				// 125000 units from the map, and walked into the storm (bots 36 and 42 in iter6b). Check, and try again a few times.
+				if ((!bTeleported || std::fabs(Placed.X - Drop.X) > 3000.0f || std::fabs(Placed.Y - Drop.Y) > 3000.0f) && PlayerBot.LateDropTries < 5)
+				{
+					++PlayerBot.LateDropTries;
+					PlayerBot.bJumpedFromBus = false; // the next tick picks a spot and tries again
+					LOG_WARN(LogBots, "Bot #{} late drop to ({:.0f}, {:.0f}, {:.0f}) did not take (teleport {}, now at ({:.0f}, {:.0f}, {:.0f})), attempt {}", PlayerBot.Id, Drop.X, Drop.Y, Drop.Z, bTeleported, Placed.X, Placed.Y, Placed.Z, PlayerBot.LateDropTries);
+					continue;
+				}
 
 				static auto LateMovementOffset = CurrentPawn->GetOffset("CharacterMovement");
 
