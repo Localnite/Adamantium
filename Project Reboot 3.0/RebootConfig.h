@@ -31,6 +31,8 @@ namespace RebootConfig
 		bool bExit = false;         // test: close the server when it ends
 		bool bNavBuild = false;     // explore the navigation map, save it and close
 		std::string Playlist;       // playlist to play, empty = the default
+		std::string NameMode = "csv";        // where bot names come from: csv = the NameFile below, autogen = made up from two word lists (Shadow Wolf42)
+		std::string NameFile = "bot_names.csv"; // the csv names: one per line, first column, # starts a comment; a relative path is next to reboot.ini
 
 		// Overnight-search knobs (defaults are the shipped values; -reboot.Bots.<Key>=<value> overrides each).
 		float FleeRatio = 0.18f;      // human flee ratio (survival / aggression)
@@ -97,6 +99,10 @@ namespace RebootConfig
 			"NavBuild=false\r\n"
 			"; playlist to play, empty = the default\r\n"
 			"Playlist=\r\n"
+			"; where bot names come from: csv = the NameFile (one name per line), autogen = made-up names\r\n"
+			"NameMode=csv\r\n"
+			"; the csv names file, a relative path is next to reboot.ini\r\n"
+			"NameFile=bot_names.csv\r\n"
 			"\r\n"
 			"[SaveTheWorld]\r\n"
 			"; false = Reboot leaves the Zone (Save the World) game mode alone\r\n"
@@ -236,6 +242,8 @@ namespace RebootConfig
 		Out.Bots.bExit = Flag(L"Bots", L"Exit", Out.Bots.bExit);
 		Out.Bots.bNavBuild = Flag(L"Bots", L"NavBuild", Out.Bots.bNavBuild);
 		Out.Bots.Playlist = Text(L"Bots", L"Playlist", "");
+		Out.Bots.NameMode = Text(L"Bots", L"NameMode", "csv");
+		Out.Bots.NameFile = Text(L"Bots", L"NameFile", "bot_names.csv");
 		Out.Bots.FleeRatio = (float)Number(L"Bots", L"FleeRatio", Out.Bots.FleeRatio);
 		Out.Bots.HurtRatio = (float)Number(L"Bots", L"HurtRatio", Out.Bots.HurtRatio);
 		Out.Bots.PreferredGain = (float)Number(L"Bots", L"PreferredGain", Out.Bots.PreferredGain);

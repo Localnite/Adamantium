@@ -1826,6 +1826,40 @@ void AFortPlayerController::ClientOnPawnDiedHook(AFortPlayerController* PlayerCo
 
 	DeadPlayerState->EndDBNOAbilities();
 
+	// Killed by a bot: the game takes the killer's pawn from its controller (PrepareDeathReport, and OnPawnDied for PlayerToSpectateOnDeath), and a
+	// bot's controller has none. With nobody to spectate, SpectateOnDeath falls back to the first living pawn in the world: some other bot.
+	// OnPawnDied has already set the target and calls this afterwards, and the spectate timer only reads it later, so it is put right here.
+	if (Fortnite_Version >= 6 && !KillerPawn && KillerPlayerState && KillerPlayerState != DeadPlayerState)
+	{
+		AFortPlayerPawn* KillersPawn = nullptr;
+		auto AllPawns = UGameplayStatics::GetAllActorsOfClass(GetWorld(), AFortPlayerPawnAthena::StaticClass());
+
+		for (int i = 0; i < AllPawns.Num(); ++i)
+		{
+			auto Candidate = (AFortPlayerPawn*)AllPawns.at(i);
+
+			if (Candidate && !Candidate->IsActorBeingDestroyed() && Candidate->GetPlayerState() == (UObject*)KillerPlayerState && Candidate->GetHealth() > 0.0f)
+			{
+				KillersPawn = Candidate;
+				break;
+			}
+		}
+
+		AllPawns.Free();
+
+		static auto PlayerToSpectateOnDeathOffset = PlayerController->GetOffset("PlayerToSpectateOnDeath", false);
+
+		if (KillersPawn)
+		{
+			*(AFortPawn**)(__int64(DeathReport) + MemberOffsets::DeathReport::KillerPawn) = KillersPawn;
+
+			if (PlayerToSpectateOnDeathOffset != -1)
+				PlayerController->Get<APawn*>(PlayerToSpectateOnDeathOffset) = KillersPawn;
+		}
+
+		LOG_INFO(LogDev, "Spectate: killed by {}, its pawn {} (PlayerToSpectateOnDeath at {})", BotRegistry::LabelFor(KillerPlayerState), KillersPawn ? "found" : "not found", PlayerToSpectateOnDeathOffset);
+	}
+
 	return ClientOnPawnDiedOriginal(PlayerController, DeathReport);
 }
 

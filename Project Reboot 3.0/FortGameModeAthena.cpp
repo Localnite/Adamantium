@@ -38,13 +38,90 @@
 #include "TSubclassOf.h"
 #include "FortAthenaSupplyDrop.h"
 
+// -PROD_PLAYLIST (prodopts.h): the playlist a player picked in the lobby, sent by the backend. A name is compared without regard to case with
+// every loaded playlist's asset name and PlaylistName; a path, or a name that is not loaded, is loaded from the paks. Looked up once.
+static UFortPlaylistAthena* FindProdPlaylist()
+{
+	static bool bLookedUp = false;
+	static UFortPlaylistAthena* Found = nullptr;
+
+	const std::string& Wanted = ProdMatch::Get().Playlist;
+
+	if (bLookedUp || Wanted.empty())
+		return Found;
+
+	bLookedUp = true;
+
+	static auto PlaylistClass = FindObject<UClass>(L"/Script/FortniteGame.FortPlaylistAthena");
+
+	auto Lower = [](std::string Text) {
+		for (auto& Letter : Text)
+			Letter = (char)tolower((unsigned char)Letter);
+
+		return Text;
+	};
+
+	auto Load = [&](std::string Path) -> UFortPlaylistAthena* {
+		if (Path.find('.') == std::string::npos)
+			Path += "." + Path.substr(Path.rfind('/') + 1); // /Game/X/Playlist_A -> /Game/X/Playlist_A.Playlist_A
+
+		const std::wstring WidePath(Path.begin(), Path.end());
+		auto Playlist = FindObject<UFortPlaylistAthena>(WidePath.c_str());
+		return Playlist ? Playlist : LoadObject<UFortPlaylistAthena>(WidePath.c_str(), PlaylistClass);
+	};
+
+	if (Wanted.find('/') != std::string::npos)
+	{
+		Found = Load(Wanted);
+	}
+	else
+	{
+		const std::string Name = Lower(Wanted);
+
+		for (auto Object : GetAllObjectsOfClass(PlaylistClass))
+		{
+			const std::string ObjectName = Object->GetName();
+
+			if (ObjectName.starts_with("Default__"))
+				continue;
+
+			static auto PlaylistNameOffset = Object->GetOffset("PlaylistName");
+
+			if (Lower(ObjectName) == Name || Lower(Object->Get<FName>(PlaylistNameOffset).ToString()) == Name)
+			{
+				Found = (UFortPlaylistAthena*)Object;
+				break;
+			}
+		}
+
+		// not loaded yet: the default playlists are in this folder (asset paths are not case sensitive)
+		if (!Found)
+			Found = Load("/Game/Athena/Playlists/" + Wanted);
+	}
+
+	if (Found)
+	{
+		PlaylistName = Found->GetPathName();
+		LOG_INFO(LogPlaylist, "Playing the playlist {} (asked for {})", PlaylistName, Wanted);
+	}
+	else
+	{
+		LOG_ERROR(LogPlaylist, "The playlist {} was not found, playing {} instead", Wanted, PlaylistName);
+	}
+
+	return Found;
+}
+
 static UFortPlaylistAthena* GetPlaylistToUse()
 {
 	Bots::TestOptions(); // reads -BOT_PLAYLIST before the playlist is looked up
 
 	// LOG_DEBUG(LogDev, "PlaylistName: {}", PlaylistName);
 
-	auto Playlist = FindObject<UFortPlaylistAthena>(PlaylistName);
+	auto Playlist = FindProdPlaylist();
+
+	if (!Playlist)
+		Playlist = FindObject<UFortPlaylistAthena>(PlaylistName);
 
 	if (Globals::bGoingToPlayEvent)
 	{

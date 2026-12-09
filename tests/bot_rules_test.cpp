@@ -2,6 +2,7 @@
 // g++ -std=c++17 -O1 -Wall -Wextra -I"../Project Reboot 3.0" -o bot_rules_test bot_rules_test.cpp && ./bot_rules_test
 #include "BotRules.h"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -281,6 +282,128 @@ int main()
 		Check(!P.Sample(3.1, 0.3, true), "clear stands up");
 		Check(PickupWait(0.4, 0.1), "pickup claim holds the bot still");
 		Check(!PickupWait(1.6, 0.1), "pickup hold expires");
+	}
+
+	// 26. POI population density: the headline towns outrank every other sublevel
+	{
+		const double Tilted = PoiPopWeight("Lab_001_e4693692", 12, 33437, -689);
+		const double Lake = PoiPopWeight("Lake_003c_a4e9cb20", 5, 66302, -42365);
+		const double Dusty = PoiPopWeight("Diner_001", 7, 47933, -3520);
+		const double Salty = PoiPopWeight("City_001", 4, 33447, -56480);
+		const double Retail = PoiPopWeight("GenericPlot_DCE_001", 32, -44067, -45397);
+		const double Road = PoiPopWeight("Road", 10, 120000, 100000);
+
+		const double TiltedTier = PoiPopTier("Lab_001_e4693692", 12, 33437, -689);
+		const double LakeTier = PoiPopTier("Lake_003c_a4e9cb20", 5, 66302, -42365);
+		const double DustyTier = PoiPopTier("Diner_001", 7, 47933, -3520);
+		const double SaltyTier = PoiPopTier("City_001", 4, 33447, -56480);
+		const double RetailTier = PoiPopTier("GenericPlot_DCE_001", 32, -44067, -45397);
+
+		Check(TiltedTier > LakeTier && TiltedTier > DustyTier && TiltedTier > SaltyTier, "Tilted is the most populated POI");
+		Check(LakeTier > RetailTier && DustyTier > RetailTier && SaltyTier > RetailTier, "the headline towns outrank Retail Row");
+		Check(RetailTier > PoiPopTier("Road", 30, 120000, 100000), "Retail Row outranks an unnamed chest cluster");
+		Check(Tilted > Retail && Retail > Road && Lake > Road && Dusty > Road && Salty > Road,
+			"every headline town still draws more than a road");
+		Check(PoiPopWeight("CommercialDowntown", 30, 0, 0) > 0.0
+			&& PoiPopWeight("LootLake", 10, 0, 0) > 0.0, "descriptive sublevel names still work");
+		Check(PoiPopWeight("TiltedTowers", 5, 0, 0) < PoiPopWeight("TiltedTowers", 25, 0, 0), "chests nudge a POI inside its tier");
+
+		// a share of the lobby always drops away from the bus line
+		int OffRouteBots = 0;
+
+		for (int i = 0; i < 1000; ++i)
+			OffRouteBots += ShouldDropOffRoute((double)(i % 1000) / 1000.0) ? 1 : 0;
+
+		Check(OffRouteBots == 250, "a quarter of drops go off the bus route");
+	}
+
+	// 27. self-made box: get out promptly, but hold a moment when still shooting
+	{
+		Check(!ShouldBreakOut(0.2, false, false, false), "do not tear down a box the instant it is up");
+		Check(ShouldBreakOut(2.0, false, false, false), "a quiet box is cut open after a couple of seconds");
+		Check(!ShouldBreakOut(4.0, false, true, true), "a live fight gets a few seconds of cover");
+		Check(ShouldBreakOut(7.0, false, true, true), "but not for the whole fight");
+		Check(ShouldBreakOut(0.6, true, true, true), "storm forces an immediate exit");
+	}
+
+	// 28. fight commitment survives a brief loss of sight
+	{
+		Check(KeepFight(10, 3, 30, true), "briefly hidden human keeps the fight");
+		Check(!KeepFight(20, 9, 30, false), "bot that has not seen a bot for a while may let go");
+		Check(KeepFight(3, 6, 1, false), "freshly hurt bot holds its nerve");
+		Check(KeepFight(14, 8, 30, true) && !KeepFight(14, 8, 30, false), "human contact holds longer than bot contact");
+	}
+
+	// 18b. even the best bot misses, and a target on the move is harder to hit than one standing still
+	{
+		// chance that a shot lands within a body's width (42 either side) and height (about 82 either side) at this range
+		auto HitChance = [](double Spread, double Range)
+		{
+			const double Deg = 180.0 / 3.14159265358979;
+			auto Within = [](double Limit, double Sigma) { return std::erf(Limit / (Sigma * std::sqrt(2.0))); };
+			return Within(std::atan2(42.0, Range) * Deg, Spread) * Within(std::atan2(82.0, Range) * Deg, Spread * 0.8);
+		};
+
+		auto Strafing = [&](double Skill, double Range) // 400 units a second straight across
+		{
+			return HitChance(CombinedSpread(AimSpread(Skill), TrackingSpread(400.0 / Range * 57.2958, Skill)), Range);
+		};
+
+		for (double Skill = 0.0; Skill < 100.0; Skill += 10.0)
+		{
+			Check(AimSpread(Skill + 10.0) <= AimSpread(Skill), "more skill never aims worse");
+			Check(AimDelay(Skill + 10.0) < AimDelay(Skill), "more skill reacts to movement sooner");
+			Check(Strafing(Skill, 1000.0) < HitChance(AimSpread(Skill), 1000.0), "a strafing target is harder to hit");
+		}
+
+		Check(AimDelay(100.0) > 0.1, "nobody aims at the live position");
+		Check(HitChance(AimSpread(100.0), 1000.0) < 0.75, "the best bot misses a still target at 1000");
+		Check(Strafing(100.0, 1000.0) < 0.62, "the best bot misses a strafing target at 1000 a lot");
+		Check(Strafing(35.0, 1000.0) < 0.35, "an average bot mostly misses a strafing target at 1000");
+		Check(Strafing(35.0, 1000.0) > 0.08, "an average bot is still a threat");
+		Check(TrackingSpread(1000.0, 50.0) == 8.0, "tracking error is capped");
+
+		for (double Skill : { 15.0, 35.0, 60.0, 90.0 })
+			std::printf("aim: skill %2.0f  500u still %2.0f%% strafing %2.0f%%   1000u still %2.0f%% strafing %2.0f%%   2000u strafing %2.0f%%\n", Skill,
+				100 * HitChance(AimSpread(Skill), 500), 100 * Strafing(Skill, 500), 100 * HitChance(AimSpread(Skill), 1000), 100 * Strafing(Skill, 1000), 100 * Strafing(Skill, 2000));
+
+		// the same for the old spread, for comparison
+		for (double Skill : { 15.0, 35.0, 60.0, 90.0 })
+			std::printf("old: skill %2.0f  500u %2.0f%%   1000u %2.0f%%\n", Skill, 100 * HitChance((std::fmax)(0.4, 12.0 * std::exp(-Skill / 30.0)), 500), 100 * HitChance((std::fmax)(0.4, 12.0 * std::exp(-Skill / 30.0)), 1000));
+	}
+
+	// 29. sight: the view field and how quickly a bot notices, shipped values (SightTuning defaults)
+	{
+		const SightTuning T;
+
+		Check(ViewField(0, false, 2000, false, T) == 1.0, "sight: dead ahead is full strength");
+		Check(ViewField(100, false, 2000, false, T) == 1.0, "sight: 100 degrees off is still full (normal view)");
+		Check(std::fabs(ViewField(180, false, 2000, false, T) - 0.55) < 1e-9, "sight: directly behind, far away, normal view, is the 0.55 floor");
+		Check(std::fabs(ViewField(180, true, 2000, false, T) - 0.6) < 1e-9, "sight: directly behind, far away, alert view, is 0.6");
+
+		// monotone: turning further away never sees better
+		bool Monotone = true;
+		for (double Off = 0; Off < 180; Off += 2)
+			if (ViewField(Off + 2, false, 2000, false, T) > ViewField(Off, false, 2000, false, T) + 1e-12) Monotone = false;
+		Check(Monotone, "sight: field never grows with angle (normal)");
+
+		// the close floors: somebody a body-length behind is seen at least at 0.6, and at 0.9 when in plain sight of the eyes
+		Check(ViewField(180, false, 300, false, T) >= 0.6 - 1e-12, "sight: 3 m directly behind is at least 0.6");
+		Check(ViewField(180, false, 300, true, T) >= 0.9 - 1e-12, "sight: 3 m behind and visible to the eyes is at least 0.9");
+		Check(ViewField(180, false, 1200, false, T) >= 0.55 - 1e-12 && ViewField(180, false, 1200, false, T) < 0.6, "sight: 12 m directly behind is only the behind/peripheral floor");
+
+		// no sight at all, no notice
+		Check(SecondsToNotice(300, 0, false, 0.0, 1.0, 1.0, false, T) >= 30.0, "sight: a target that is never visible is never noticed");
+
+		// the shipped behaviour the user asked for: a player right behind is noticed in a few seconds, not never
+		const double Behind3m = SecondsToNotice(300, 180, false, 1.0, 1.0, 1.0, false, T);
+		const double Behind10m = SecondsToNotice(1000, 180, false, 1.0, 1.0, 1.0, false, T);
+		std::printf("sight: notice time, visible and normal alertness: 3 m behind %.2fs, 10 m behind %.2fs\n", Behind3m, Behind10m);
+		Check(Behind3m < 3.0, "sight: 3 m behind is noticed in under 3 s");
+		Check(Behind10m < 15.0, "sight: 10 m behind is noticed in under 15 s");
+
+		// a sharp bot (alertness 1.9) in alert, 5 m away, dead ahead, is noticed well inside a second
+		Check(SecondsToNotice(500, 0, true, 1.0, 1.0, 1.9, false, T) < 1.0, "sight: a sharp alert bot notices 5 m ahead within a second");
 	}
 
 	if (Failures == 0)

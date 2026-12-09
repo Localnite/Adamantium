@@ -9,6 +9,8 @@
 //   -PROD_BUS_PAUSE=S         seconds between the last bot being added and the bus countdown (default 3.5)
 //   -PROD_COUNTDOWN=S         length of the bus countdown (default 10, the same as the GUI button)
 //   -PROD_FILL=N              players in the match once the bots are in (default: everything the playlist holds)
+//   -PROD_PLAYLIST=<playlist> the playlist to play: its name in any case (playlist_defaultduo, as the lobby sends it) or its path
+//                             (/Game/Athena/Playlists/Playlist_DefaultDuo). Default: the built-in one (Solo)
 //   -PROD_DRAIN_GRACE=S       seconds with nobody connected, after the bots were added, before the server closes (default 10)
 //   -PROD_IDLE_TIMEOUT=S      close if nobody has joined this long after the server was ready (default 600, 0 = never)
 //   -PROD_END_GRACE=S         close this long after the match has a winner, even if players are still connected (default 90)
@@ -34,6 +36,7 @@ namespace ProdMatch
 		float BusPause = 3.5f;
 		float Countdown = 10.0f;
 		int FillTotal = -1;
+		std::string Playlist;
 		float DrainGrace = 10.0f;
 		float IdleTimeout = 600.0f;
 		float EndGrace = 90.0f;
@@ -106,6 +109,7 @@ namespace ProdMatch
 		Out.MatchId = Text(L"-prod_match_id=");
 		Out.Callback = Text(L"-prod_callback=");
 		Out.Token = Text(L"-prod_token=");
+		Out.Playlist = Text(L"-prod_playlist=");
 
 		float Fill = -1.0f, Orphan = (float)Out.OrphanLimit;
 		Number(L"-prod_join_window=", Out.JoinWindow);

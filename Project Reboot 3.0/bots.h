@@ -632,6 +632,16 @@ inline void PreloadBotHeroes()
 struct BotSpawnTimes { double Actors = 0, Setup = 0, Abilities = 0, Inventory = 0, Skin = 0, Rest = 0; int Count = 0; };
 inline BotSpawnTimes gSpawnTimes;
 
+
+// The bots waiting for their turn to spawn. SpawnBotsAtPlayerStarts queues them with the time each one arrives, and Bots::DrainPendingSpawns
+// (every Tick) spawns them then, so a match does not get a hitch of dozens of spawns in one frame.
+struct PendingBotSpawn { AActor* PlayerStart; double Due; };
+inline std::deque<PendingBotSpawn> gPendingBotSpawns;
+inline double gSpawnBatchStart = 0.0;   // PerfNow() when the queue last went from empty to busy
+inline size_t gSpawnBatchSkins = 0;     // skins loaded ahead when that happened
+inline constexpr double kStartSpawnGap = 0.0;   // seconds between bots arriving (0 = all at once; spacing them out made the clients show one name for every bot)
+inline constexpr double kMinSpawnGap = 0.0;
+
 class PlayerBot
 {
 public:
@@ -873,14 +883,12 @@ public:
 
 	void SetName(const FString& NewName)
 	{
-		if (// true ||
-			Fortnite_Version < 9
-			)
+		// ServerChangeName only exists on a PlayerController; a bot's AI controller is not one, so on old builds the name was never written.
+		auto PlayerController = Fortnite_Version < 9 ? Cast<APlayerController>(Controller) : nullptr;
+
+		if (PlayerController)
 		{
-			if (auto PlayerController = Cast<APlayerController>(Controller))
-			{
-				PlayerController->ServerChangeName(NewName);
-			}
+			PlayerController->ServerChangeName(NewName);
 		}
 		else
 		{
@@ -894,9 +902,63 @@ public:
 	// FString::Set keeps the pointer it is given, so the name's characters must outlive the call (BotBrain::StableWide).
 	FString GetRandomName()
 	{
+		return MakeEngineName(BotBrain::MakeBotName());
+	}
+
+	static FString MakeEngineName(const std::wstring& Name)
+	{
 		FString NewName;
-		NewName.Set(BotBrain::StableWide(BotBrain::MakeBotName()));
+
+		// The engine may free or keep the buffer of the name it is given, so it has to be a real engine allocation, not a pointer into our own storage.
+		if (FMemory::Realloc)
+		{
+			const int Count = (int)Name.size() + 1;
+			auto Buffer = (wchar_t*)FMemory::Realloc(nullptr, Count * sizeof(wchar_t), 0);
+
+			if (Buffer)
+			{
+				memcpy(Buffer, Name.c_str(), Count * sizeof(wchar_t));
+				NewName.Data.Data = Buffer;
+				NewName.Data.ArrayNum = NewName.Data.ArrayMax = Count;
+				return NewName;
+			}
+		}
+
+		NewName.Set(BotBrain::StableWide(Name));
 		return NewName;
+	}
+
+	// A real player's UniqueId is 18 replication bytes (0x11, 0x10, then a 16 byte account id). A bot had none, so every bot looked like the same
+	// player to anything keyed on it (the client's name lookup, the game member list). Give each bot its own, built the same way.
+	static void GiveUniqueId(AFortPlayerStateAthena* State)
+	{
+		static int UniqueIdOffset = State->GetOffset("UniqueId", false);
+		static uint64_t Counter = 0;
+
+		if (UniqueIdOffset == -1 || !FUniqueNetIdRepl::HasReplicationBytes() || !FMemory::Realloc)
+			return;
+
+		uint8_t Bytes[18] = { 0x11, 0x10 };
+		uint64_t Seed = 0x9E3779B97F4A7C15ull * (++Counter) ^ (uint64_t)GetTickCount64();
+
+		for (int Half = 0; Half < 2; ++Half) // splitmix64, twice: 16 bytes that do not look like a counter
+		{
+			uint64_t Z = (Seed += 0x9E3779B97F4A7C15ull);
+			Z = (Z ^ (Z >> 30)) * 0xBF58476D1CE4E5B9ull;
+			Z = (Z ^ (Z >> 27)) * 0x94D049BB133111EBull;
+			Z ^= Z >> 31;
+			memcpy(Bytes + 2 + Half * 8, &Z, 8);
+		}
+
+		auto& Raw = State->GetPtr<FUniqueNetIdRepl>(UniqueIdOffset)->GetReplicationBytes();
+		auto Buffer = (uint8_t*)FMemory::Realloc(nullptr, sizeof(Bytes), 0);
+
+		if (!Buffer)
+			return;
+
+		memcpy(Buffer, Bytes, sizeof(Bytes));
+		Raw.Data = Buffer;
+		Raw.ArrayNum = Raw.ArrayMax = (int)sizeof(Bytes);
 	}
 
 	// Solo: bots take team numbers from the top of the range downwards, and the real players get the lowest ones from Reboot's own PickTeam as they join.
@@ -982,10 +1044,12 @@ public:
 			Controller->Possess(Pawn);
 		}
 
-		FString BotNewName = GetRandomName();
+		const std::wstring BotNameText = BotBrain::MakeBotName();
+		FString BotNewName = MakeEngineName(BotNameText);
 		
 		LOG_INFO(LogBots, "BotNewName: {}", BotNewName.ToString());
 		SetName(BotNewName);
+		GiveUniqueId(PlayerState);
 
 		PlayerState->GetTeamIndex() = PickBotTeam(GameMode, Controller);
 
@@ -1314,6 +1378,8 @@ namespace Bots
 		gNavExperiment = gNavExperiment || Command.find(L"-bot_navexperiment") != std::wstring::npos;
 		gNavMesh = gNavMesh || Command.find(L"-bot_navmesh") != std::wstring::npos;
 		if (Command.find(L"-bot_nomesh") != std::wstring::npos) gNavMesh = false;
+		// -BOT_NOAINPUT: A/B switch for the native AI sense/nav inputs (noise, damage, reachable points)
+		if (Command.find(L"-bot_noainput") != std::wstring::npos) gEngineAINoise = false;
 
 		if (Number(L"-bot_count=", Value)) gTest.BotCount = (int)Value;
 		if (Number(L"-bot_fill=", Value)) gTest.FillTotal = (int)Value;
@@ -1354,6 +1420,9 @@ namespace Bots
 
 	static bool gBotsFilled = false;
 	static void FillBots(const char* Why);
+	static double FillSpawnGap(int Need);
+	static void DrainPendingSpawns(float Now);
+	static void LogBotTeams();
 	static void MaybeFillBots(AFortGameStateAthena* GameState, float Now);
 
 	// Starts the bus by itself, watches the match and ends the test (see the options above).
@@ -2005,6 +2074,7 @@ namespace Bots
 		static AActor* BoundsVolume = nullptr;
 		static float NextNudge = 0.0f;
 		static int Nudges = 0;
+		static bool bMeshWasUp = false; // once the mesh has been seen, a "not ready" sample means nothing (see the nudge below)
 
 		if (!gNavMesh || bFailed || Pawns.empty())
 			return;
@@ -2242,7 +2312,9 @@ namespace Bots
 			}
 
 			// still nothing a minute or two in: tell the system about the bounds again and register everybody again (a few times at most)
-			if (!gMeshReady && Nudges < 4 && Now >= NextNudge && Now > StartedAt + 70.0f)
+			// Only while the mesh has never been up. The readiness sample looks at a few grounded bots only, so late in a match it can read "not ready" with
+			// the mesh working fine; re-announcing the bounds then rebuilt nav data under the bots' routes and crashed Tick:bot-brain (13:33, 2026-12-07).
+			if (!gMeshReady && !bMeshWasUp && Nudges < 4 && Now >= NextNudge && Now > StartedAt + 70.0f)
 			{
 				NextNudge = Now + 60.0f;
 				++Nudges;
@@ -2266,6 +2338,8 @@ namespace Bots
 			}
 
 			gMeshReady = Hit > 0;
+			if (gMeshReady)
+				bMeshWasUp = true;
 		}
 
 		// Does the mesh have links? From each bot, look for ledges (a drop of 2 to 14 metres a few steps away, nothing in the way) and for railings or walls between two
@@ -2555,30 +2629,61 @@ namespace Bots
 			AmountOfBots = MaxBotsWithOnePlayer;
 		}
 
-		// Find playerstart (scuffed)
+		// The bots arrive one at a time (see gPendingBotSpawns). Each one takes a player start now and its time of arrival is set here.
+		const double Gap = bFill ? FillSpawnGap(AmountOfBots) : kStartSpawnGap;
+		const double Now = UGameplayStatics::GetTimeSeconds(GetWorld());
 
-		gSpawnTimes = BotSpawnTimes{};
-		const double SpawnStart = BotBrain::PerfNow();
-		const size_t SkinsReady = gHeroPool.NextLoad;
-
-		// the summary is logged however the loop ends
-		struct LogAtEnd
+		if (gPendingBotSpawns.empty())
 		{
-			double Start; size_t Ready;
-			~LogAtEnd()
-			{
-				const auto& T = gSpawnTimes;
-				LOG_INFO(LogBots, "BotSpawnTime: {} bots in {:.0f} ms ({:.1f} ms a bot): actors {:.0f}, name/team {:.0f}, abilities {:.0f}, inventory {:.0f}, skin {:.0f}, rest {:.0f} ms; {} skins were loaded ahead",
-					T.Count, BotBrain::PerfNow() - Start, T.Count ? (BotBrain::PerfNow() - Start) / T.Count : 0.0, T.Actors, T.Setup, T.Abilities, T.Inventory, T.Skin, T.Rest, Ready);
-			}
-		} SpawnLog{ SpawnStart, SkinsReady };
+			gSpawnTimes = BotSpawnTimes{};
+			gSpawnBatchStart = BotBrain::PerfNow();
+			gSpawnBatchSkins = gHeroPool.NextLoad;
+		}
+
+		double Due = gPendingBotSpawns.empty() ? Now : (std::max)(Now, gPendingBotSpawns.back().Due + Gap);
 
 		for (int i = 0; i < AmountOfBots; ++i)
 		{
 			AActor* PlayerStart = PlayerStarts.at(std::rand() % (PlayerStarts.size() - 1));
 
 			if (!PlayerStart)
+				break;
+
+			gPendingBotSpawns.push_back({ PlayerStart, Due });
+			Due += Gap;
+		}
+
+		LOG_INFO(LogBots, "BotQueue: {} bots queued, one every {:.2f} s, the last one in {:.0f} s ({})", (int)gPendingBotSpawns.size(), Gap, gPendingBotSpawns.empty() ? 0.0 : gPendingBotSpawns.back().Due - Now, bFill ? "fill" : "match start");
+	}
+
+	// The gap between the bots of a fill: they must all be in before the bus, so the gap shrinks with the number of bots.
+	static double FillSpawnGap(int Need)
+	{
+		(void)Need;
+		return 0.0;
+	}
+
+	// Spawns the queued bots whose time has come. Called every Tick. Once the bus has gone the rest may not wait for their turns, so a few come per frame.
+	static void DrainPendingSpawns(float Now)
+	{
+		if (gPendingBotSpawns.empty())
+			return;
+
+		auto GameState = Cast<AFortGameStateAthena>(GetWorld()->GetGameState());
+		const bool bBusGone = GameState && (GameState->GetGamePhase() == EAthenaGamePhase::Aircraft || GameState->GetGamePhase() == EAthenaGamePhase::SafeZones);
+		(void)bBusGone;
+		const int PerFrame = 1000; // all of them in this frame
+		int Done = 0;
+
+		for (; Done < PerFrame && !gPendingBotSpawns.empty() && gPendingBotSpawns.front().Due <= Now; ++Done)
+		{
+			AActor* PlayerStart = gPendingBotSpawns.front().PlayerStart;
+			gPendingBotSpawns.pop_front();
+
+			if (!PlayerStart || !PlayerStart->IsValidLowLevel())
 			{
+				LOG_WARN(LogBots, "BotQueue: a spawn point is gone; dropping the {} bots still queued", (int)gPendingBotSpawns.size());
+				gPendingBotSpawns.clear();
 				return;
 			}
 
@@ -2587,7 +2692,8 @@ namespace Bots
 			if (!NewBot)
 			{
 				// Initialize logged why; trying the other bots would fail the same way (this used to crash on the null controller)
-				LOG_ERROR(LogBots, "Bot spawn failed; stopping after {} of {} bots", i, AmountOfBots);
+				LOG_ERROR(LogBots, "Bot spawn failed; dropping the {} bots still queued", (int)gPendingBotSpawns.size());
+				gPendingBotSpawns.clear();
 				return;
 			}
 
@@ -2604,7 +2710,36 @@ namespace Bots
 			}
 		}
 
-		return;
+		if (Done > 0 && gPendingBotSpawns.empty())
+		{
+			const auto& T = gSpawnTimes;
+			const double Work = T.Actors + T.Setup + T.Abilities + T.Inventory + T.Skin + T.Rest;
+			LOG_INFO(LogBots, "BotSpawnTime: {} bots arrived over {:.1f} s; spawning took {:.0f} ms ({:.1f} ms a bot: actors {:.0f}, name/team {:.0f}, abilities {:.0f}, inventory {:.0f}, skin {:.0f}, rest {:.0f} ms); {} skins were loaded ahead",
+				T.Count, (BotBrain::PerfNow() - gSpawnBatchStart) / 1000.0, Work, T.Count ? Work / T.Count : 0.0, T.Actors, T.Setup, T.Abilities, T.Inventory, T.Skin, T.Rest, gSpawnBatchSkins);
+			LogBotTeams();
+		}
+	}
+
+	// How the bots are spread over the teams (logged once they are all in).
+	static void LogBotTeams()
+	{
+		std::map<int, int> PerTeam;
+
+		for (auto& Bot : AllPlayerBotsToTick)
+		{
+			if (Bot.PlayerState)
+				++PerTeam[(int)Bot.PlayerState->GetTeamIndex()];
+		}
+
+		std::string Summary;
+
+		for (auto& Pair : PerTeam)
+		{
+			if (Summary.size() < 400)
+				Summary += std::format("team {}: {} bots; ", Pair.first, Pair.second);
+		}
+
+		LOG_INFO(LogBots, "BotTeams: {} bots on {} teams: {}", (int)AllPlayerBotsToTick.size(), (int)PerTeam.size(), Summary);
 	}
 
 	// ---- filling the match with bots just before the bus ----
@@ -2631,30 +2766,14 @@ namespace Bots
 
 		gBotsFilled = true;
 		const int Humans = CountHumans();
-		const int Existing = (int)AllPlayerBotsToTick.size();
+		const int Existing = (int)AllPlayerBotsToTick.size() + (int)gPendingBotSpawns.size(); // (the ones still queued count too)
 		const int Need = FillTarget() - Humans - Existing;
 		LOG_INFO(LogBots, "BotFill ({}): {} real players here, {} bots already, target {} players -> adding {} bots (playlist {}, {} per team)", Why, Humans, Existing, FillTarget(), Need > 0 ? Need : 0, PlaylistName, PlaylistSquadSize());
 
 		if (Need > 0)
-			SpawnBotsAtPlayerStarts(Need, true);
-
-		std::map<int, int> PerTeam;
-
-		for (auto& Bot : AllPlayerBotsToTick)
-		{
-			if (Bot.PlayerState)
-				++PerTeam[(int)Bot.PlayerState->GetTeamIndex()];
-		}
-
-		std::string Summary;
-
-		for (auto& Pair : PerTeam)
-		{
-			if (Summary.size() < 400)
-				Summary += std::format("team {}: {} bots; ", Pair.first, Pair.second);
-		}
-
-		LOG_INFO(LogBots, "BotFill: {} bots now on {} teams: {}", (int)AllPlayerBotsToTick.size(), (int)PerTeam.size(), Summary);
+			SpawnBotsAtPlayerStarts(Need, true); // queued: they arrive over the time left before the bus (see DrainPendingSpawns)
+		else if (gPendingBotSpawns.empty())
+			LogBotTeams();
 	}
 
 	static void MaybeFillBots(AFortGameStateAthena* GameState, float Now)
@@ -3226,86 +3345,117 @@ namespace Bots
 			return;
 		}
 
-		// Credit whoever hurt it last (a bot or a player, recorded when the shot landed); if nobody did, the nearest real player within reach.
 		AFortPlayerStateAthena* KillerState = nullptr;
 		AFortPlayerPawn* KillerPawn = nullptr;
-		float BestDistance = 6000.0f;
-
+		UFortWeaponItemDefinition* KillerWeapon = nullptr;
 		std::string WeaponPath;
+		int ReportedCause = -1;
+		const char* Source = "none";
+		const float Now = UGameplayStatics::GetTimeSeconds(GetWorld());
 
-		if (auto WeaponFound = BotBrain::gLastWeaponPath.find(DeadPawnKey); WeaponFound != BotBrain::gLastWeaponPath.end())
+		auto Take = [DeadPawnKey](auto& Map, auto Default)
 		{
-			WeaponPath = WeaponFound->second;
-			BotBrain::gLastWeaponPath.erase(WeaponFound);
+			auto Found = Map.find(DeadPawnKey);
+
+			if (Found != Map.end())
+			{
+				Default = Found->second;
+				Map.erase(Found);
+			}
+
+			return Default;
+		};
+
+		// Take everything on record for this pawn, whether it is used or not: its address can be reused by another pawn.
+		auto Report = BotBrain::gDeathReports.find(DeadPawnKey);
+		const bool bReported = Report != BotBrain::gDeathReports.end();
+		const BotBrain::BotDeathReport Death = bReported ? Report->second : BotBrain::BotDeathReport{};
+
+		if (bReported)
+			BotBrain::gDeathReports.erase(Report);
+
+		AFortPlayerStateAthena* LastDamager = Take(BotBrain::gLastDamager, (AFortPlayerStateAthena*)nullptr);
+		const float DamageAgo = Now - Take(BotBrain::gLastDamageTime, -100.0f);
+		const float FellAgo = Now - Take(BotBrain::gFallTime, -100.0f);
+		const std::string LastWeaponPath = Take(BotBrain::gLastWeaponPath, std::string());
+		BotBrain::gThreatPos.erase(DeadPawnKey);
+		BotBrain::gThreatTime.erase(DeadPawnKey);
+		BotBrain::gThreatPawn.erase(DeadPawnKey);
+
+		if (bReported)
+		{
+			// the engine's own account of this death (see RecordPawnReport), or ours if the storm or a fall did it
+			Source = "report";
+			KillerState = Death.Killer;
+			WeaponPath = Death.WeaponPath;
+
+			if (Death.bHasCause)
+				ReportedCause = Death.DeathCause;
+
+			// as before, only a real player's pawn goes to the game: a bot's has no controller
+			if (KillerState && !BotBrain::IsBotPlayerState(KillerState) && Death.KillerPawn && Death.KillerPawn->IsValidLowLevel())
+			{
+				KillerPawn = Death.KillerPawn;
+				KillerWeapon = Death.Weapon;
+			}
 		}
-
-		// the 'fall' mark stays on a bot after it lands; a bot shot dead minutes later has not died of that fall
-		if (WeaponPath == "\x01" "fall")
+		else
 		{
-			auto FellAt = BotBrain::gFallTime.find(DeadPawnKey);
+			WeaponPath = LastWeaponPath;
 
-			if (FellAt == BotBrain::gFallTime.end() || UGameplayStatics::GetTimeSeconds(GetWorld()) - FellAt->second > 4.0f)
+			// the 'fall' mark stays on a bot after it lands; a bot shot dead minutes later has not died of that fall
+			if (WeaponPath == "\x01" "fall" && FellAgo > 4.0f)
 				WeaponPath.clear();
+
+			const bool bFellToDeath = WeaponPath == "\x01" "fall";
+
+			// With engine reports on, the last attacker is a fact but this death was not reported: only believe it for a hit just now.
+			// Without them it may be a guess, and somebody who hurt it long ago did not kill it.
+			if (!bFellToDeath && LastDamager && DamageAgo < (BotBrain::gEngineReports ? 1.0f : 5.0f))
+			{
+				Source = "last damage";
+				KillerState = LastDamager;
+			}
+			else if (!bFellToDeath && !BotBrain::gEngineReports)
+			{
+				// No engine reports on this build: the nearest real player who fired a moment ago. Standing nearby is not enough.
+				float BestDistance = 30000.0f;
+
+				for (auto& Other : BotBrain::gPawns)
+				{
+					if (!Other.Pawn || Other.bIsBot)
+						continue;
+
+					auto OtherState = Cast<AFortPlayerStateAthena>((UObject*)Other.Pawn->GetPlayerState());
+					auto Shot = BotBrain::gHumanShotTime.find(Other.Pawn);
+
+					if (!OtherState || OtherState == DeadState || Shot == BotBrain::gHumanShotTime.end() || Now - Shot->second > 4.0f)
+						continue;
+
+					const float Distance = BotBrain::Dist2D(Other.Pos, DeathLocation);
+
+					if (Distance < BestDistance)
+					{
+						BestDistance = Distance;
+						Source = "nearby shooter";
+						KillerState = OtherState;
+						KillerPawn = Other.Pawn;
+					}
+				}
+			}
+
+			if (!KillerState && !bFellToDeath)
+				WeaponPath.clear(); // a stale weapon is not what killed it
 		}
 
-		BotBrain::gFallTime.erase(DeadPawnKey);
-
-		auto Recorded = BotBrain::gLastDamager.find(DeadPawnKey);
 		const bool bFell = WeaponPath == "\x01" "fall";
 
-		if (Recorded != BotBrain::gLastDamager.end())
+		// the player may have left between the hit and this tick
+		if (KillerState && !((UObject*)KillerState)->IsValidLowLevel())
 		{
-			// somebody who hurt it long ago did not kill it (the storm or a fall did)
-			auto When = BotBrain::gLastDamageTime.find(DeadPawnKey);
-			const float Ago = When != BotBrain::gLastDamageTime.end() ? UGameplayStatics::GetTimeSeconds(GetWorld()) - When->second : 0.0f;
-
-			if (!bFell && Ago < 12.0f)
-			{
-				KillerState = Recorded->second;
-				BestDistance = -1.0f; // already decided
-			}
-
-			BotBrain::gLastDamager.erase(Recorded);
-		}
-
-		BotBrain::gLastDamageTime.erase(DeadPawnKey);
-
-		if (bFell)
-			BestDistance = -1.0f; // a fall has no killer
-
-		// The engine tells us nothing about a bot a real player killed, so work it out: the player who fired a moment ago and is in range,
-		// or failing that the closest one. Players are found from the brain's own pawn scan (the game's alive list can miss them).
-		const float CreditNow = UGameplayStatics::GetTimeSeconds(GetWorld());
-		float BestScore = 1e30f;
-
-		for (size_t i = 0; BestDistance >= 0.0f && i < BotBrain::gPawns.size(); ++i)
-		{
-			auto& Other = BotBrain::gPawns[i];
-
-			if (!Other.Pawn || Other.bIsBot)
-				continue;
-
-			auto OtherState = Cast<AFortPlayerStateAthena>((UObject*)Other.Pawn->GetPlayerState());
-
-			if (!OtherState || OtherState == DeadState)
-				continue;
-
-			const float Distance = BotBrain::Dist2D(Other.Pos, DeathLocation);
-			auto Shot = BotBrain::gHumanShotTime.find(Other.Pawn);
-			const bool bShotJustNow = Shot != BotBrain::gHumanShotTime.end() && CreditNow - Shot->second < 4.0f;
-
-			// a recent shooter within 30000 units, or anybody within 6000 (the 0.4s scan means a very fresh shot can still be missing)
-			if (!(bShotJustNow && Distance < 30000.0f) && Distance >= 6000.0f)
-				continue;
-
-			const float Score = Distance * (bShotJustNow ? 0.3f : 1.0f);
-
-			if (Score < BestScore)
-			{
-				BestScore = Score;
-				KillerState = OtherState;
-				KillerPawn = Other.Pawn;
-			}
+			KillerState = nullptr;
+			KillerPawn = nullptr;
+			KillerWeapon = nullptr;
 		}
 
 		if (KillerState && KillerState != DeadState)
@@ -3330,6 +3480,8 @@ namespace Bots
 				QuestStats::ReportKill(KillerState, KillerPawn, DeathLocation);
 		}
 
+		uint8 DeathCause = 0;
+
 		{
 			// distance for the feed entry: from the killer's pawn (a bot's or a player's) to where the victim fell
 			float KillDistance = 0.0f;
@@ -3350,7 +3502,8 @@ namespace Bots
 			if (KillerActor)
 				KillDistance = BotBrain::Dist2D(KillerActor->GetActorLocation(), DeathLocation);
 
-			FillBotDeathInfo(DeadState, KillerState, DeathLocation, KillDistance, PickDeathCause(WeaponPath, KillerState == nullptr && WeaponPath != "\x01" "fall"));
+			DeathCause = ReportedCause >= 0 ? (uint8)ReportedCause : PickDeathCause(WeaponPath, KillerState == nullptr && !bFell);
+			FillBotDeathInfo(DeadState, KillerState, DeathLocation, KillDistance, DeathCause);
 		}
 
 		// A player's items fall where they die (everything except the pickaxe); a bot's do too, so its weapons and heals can be picked up from the body.
@@ -3402,11 +3555,11 @@ namespace Bots
 		static void (*RemoveFromAlivePlayers)(AFortGameModeAthena * GameMode, AFortPlayerController * PlayerController, APlayerState * PlayerState, APawn * FinisherPawn,
 			UFortWeaponItemDefinition * FinishingWeapon, uint8_t DeathCause, char a7) = decltype(RemoveFromAlivePlayers)(Addresses::RemoveFromAlivePlayers);
 
-		RemoveFromAlivePlayers(GameMode, Controller, KillerState, KillerPawn, nullptr, 0, 0);
+		RemoveFromAlivePlayers(GameMode, Controller, KillerState, KillerPawn, KillerWeapon, KillerPawn ? DeathCause : 0, 0);
 
 		LOG_INFO(LogBots, "KillFeed: entries now {} after RemoveFromAlivePlayers", KillFeedCount(GameState));
 
-		LOG_INFO(LogBots, "Bot #{} removed from the alive list; PlayersLeft is now {}, TeamsLeft {}, killer={} ({}), weapon '{}', fell={}", Bot.Id, GameState->GetPlayersLeft(), GameState->GetTeamsLeft(), KillerState != nullptr, KillerState ? (BotBrain::IsBotPlayerState(KillerState) ? BotRegistry::LabelFor(KillerState) : std::string("a real player")) : std::string("nobody"), WeaponPath, bFell);
+		LOG_INFO(LogBots, "Bot #{} removed from the alive list; PlayersLeft is now {}, TeamsLeft {}, killer={} ({}), weapon '{}', fell={}, cause={}, credit from {}", Bot.Id, GameState->GetPlayersLeft(), GameState->GetTeamsLeft(), KillerState != nullptr, KillerState ? (BotBrain::IsBotPlayerState(KillerState) ? BotRegistry::LabelFor(KillerState) : std::string("a real player")) : std::string("nobody"), WeaponPath, bFell, (int)DeathCause, Source);
 	}
 
 
@@ -3494,6 +3647,8 @@ namespace Bots
 
 		if (RebootConfig::Get().Bots.bEnabled)
 			PreloadBotHeroes(); // the coming bots' skins, a few at a time during warmup
+
+		DrainPendingSpawns((float)UGameplayStatics::GetTimeSeconds(GetWorld())); // the queued bots arrive when their time comes
 
 		if (AllPlayerBotsToTick.size() == 0)
 		{

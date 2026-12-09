@@ -12,9 +12,13 @@
 //   11-16 spatial hash, combat movement, footsteps, aim alignment, incoming shots, arrival
 //   17-23 fire cadence, aim error, healing, loot scoring, storm destinations, landing, hit pressure
 //   24-25 squad allocation, posture rhythm (plus the pickup wait helper)
+//   26-28 POI population density, breaking out of a self-made box, fight commitment
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -370,12 +374,25 @@ namespace BotRules
 		{
 			if (Now < NextAt) return;
 			NextAt = Now + 0.45 + 0.45 * Random01;
-			const double Scale = 0.2 + Skill / 100.0; // higher skill = smaller error
+			// Higher skill = smaller error (the old formula grew the error with skill).
+			const double Scale = 0.15 + (100.0 - Skill) / 200.0;
 			X = (Random01 * 2.0 - 1.0) * 14.0 * Scale;
 			Y = (Random02 * 2.0 - 1.0) * 14.0 * Scale;
 			Z = 32.0 + 26.0 * Random03;
 		}
 	};
+
+	// ---- 18b. how well a bot shoots (degrees, one standard deviation) ----
+	// Steady aim. Even the best has a spread: it used to fall to 0.4 degrees, 7 units at 1000, so a locked-on bot never missed.
+	inline double AimSpread(double Skill) { return (std::fmax)(2.8, 11.5 * std::exp(-Skill / 50.0)); }
+
+	// On top of that, for a target crossing the view at DegPerSec: nobody follows a strafing player exactly.
+	inline double TrackingSpread(double DegPerSec, double Skill) { return (std::fmin)(8.0, DegPerSec * (0.13 - 0.0004 * Skill)); }
+
+	inline double CombinedSpread(double A, double B) { return std::sqrt(A * A + B * B); }
+
+	// How old what the bot aims at is (seconds).
+	inline double AimDelay(double Skill) { return 0.32 - 0.0018 * Skill; }
 
 	// ---- 19. heal time-to-contact (Syndicate BotSustain::SafeUseTime) ----
 	inline double HealSafeUseTime(bool UnderFire, bool EnemyVisible, bool InStorm, bool InCover,
@@ -548,5 +565,174 @@ namespace BotRules
 	inline bool PickupWait(double Now, double Started, double Hold = 1.5)
 	{
 		return Started > 0.0 && Now >= Started && Now - Started < Hold;
+	}
+
+	// ---- 26. POI population density (Chapter 1 drop weighting) ----
+	// The four headline POIs draw a crowd even when other sublevels happen to carry more floor-loot
+	// markers: Tilted, Loot Lake, Dusty and Salty. Retail Row and the other chest-heavy towns come
+	// next, then unnamed clusters.
+	//
+	// Two ways to recognise a POI, because the 7.30 build does NOT use the descriptive Chapter 1
+	// sublevel names: Retail Row is Athena_POI_GenericPlot_DCE_001, Dusty is Diner_001, Salty is
+	// City_001 and Tilted is Lab_001 (see the 2026-11-29 match log). Name matching still covers
+	// builds whose sublevels are named properly; the anchor list covers Chapter 1 by position.
+	// These are map coordinates, not game code addresses.
+	struct PopAnchor { double X, Y, Tier; const char* Name; };
+
+	// Fixed Chapter 1 addresses of the headline towns. Sublevels stream in lazily, so the drop
+	// code needs these even before ScanContainers has seen a single chest in Retail Row.
+	inline const PopAnchor* PopAnchors(int& Count)
+	{
+		static const PopAnchor Anchors[] = {
+			{  31000.0,   3000.0, 3.2, "TiltedTowers" },
+			{  66000.0, -42000.0, 2.8, "LootLake" },
+			{  48000.0,  -3500.0, 2.8, "DustyDepot" },
+			{  34000.0, -56000.0, 2.8, "SaltySprings" },
+			{ -44000.0, -45000.0, 2.4, "RetailRow" }
+		};
+		Count = (int)(sizeof(Anchors) / sizeof(Anchors[0]));
+		return Anchors;
+	}
+
+	inline double PoiPopTier(const std::string& Name, int ChestCount, double X = 0.0, double Y = 0.0)
+	{
+		std::string LowerName = Name;
+
+		for (char& C : LowerName)
+			C = (char)std::tolower((unsigned char)C);
+
+		auto Has = [&](const char* Needle) { return LowerName.find(Needle) != std::string::npos; };
+
+		double Tier = 0.0;
+
+		if (Has("commercialdowntown") || Has("tilted")) Tier = 3.2;
+		else if (Has("lootlake") || Has("lake")) Tier = 2.8;
+		else if (Has("dusty") || Has("diner")) Tier = 2.8;
+		else if (Has("salty") || Has("city_001")) Tier = 2.8;
+		else if (Has("retail") || Has("dce")) Tier = 2.4;
+		else if (Has("pleasant") || Has("risky") || Has("wailing") || Has("flush")
+			|| Has("shifty") || Has("snobby") || Has("lucky") || Has("hazy")
+			|| Has("fatal") || Has("anarchy") || Has("junk") || Has("lazy")
+			|| Has("motel") || Has("greenacres") || Has("factories")
+			|| Has("container") || Has("village") || Has("ice") || Has("hospital")) Tier = 1.6;
+
+		// Position beats the codename: the same four towns in the Chapter 1 Season 7 map.
+		int AnchorCount = 0;
+		const PopAnchor* Anchors = PopAnchors(AnchorCount);
+
+		for (int i = 0; i < AnchorCount; ++i)
+		{
+			const double Dx = X - Anchors[i].X, Dy = Y - Anchors[i].Y;
+
+			if (Dx * Dx + Dy * Dy <= 9000.0 * 9000.0)
+				Tier = (std::max)(Tier, Anchors[i].Tier);
+		}
+
+		// Unnamed spots are ranked by how many chests they actually hold, so a 32-chest cluster is
+		// a real destination but never outranks the headline towns.
+		if (Tier <= 0.0)
+			Tier = 1.0 + (std::min)(1.2, (double)(std::max)(0, ChestCount) / 25.0);
+
+		return Tier;
+	}
+
+	inline double PoiPopWeight(const std::string& Name, int ChestCount, double X = 0.0, double Y = 0.0)
+	{
+		const double Chests = std::fmin(24.0, (double)(std::max)(0, ChestCount));
+		return PoiPopTier(Name, ChestCount, X, Y) * (0.75 + 0.25 * Chests / 12.0);
+	}
+
+	// Some players always drop well off the bus line. Reserve a slice of the bots for those POIs
+	// instead of putting every single one on the route (Retail Row saw zero visitors otherwise).
+	inline bool ShouldDropOffRoute(double Roll01)
+	{
+		return Roll01 < 0.25;
+	}
+
+	// ---- 27. breaking out of a self-made box ----
+	// A box is a moment of cover, not a room to stay in. Storm calls for an exit at once; while an
+	// enemy is still visible the bot may hold for a few seconds to shoot, but not for the rest of
+	// the fight. Without this a bot paces inside its own walls until the storm or a warp moves it.
+	inline bool ShouldBreakOut(double Waited, bool bInStorm, bool bEnemyVisible, bool bEngaged)
+	{
+		if (bInStorm)
+			return Waited >= 0.5;
+		if (bEnemyVisible && bEngaged)
+			return Waited >= 6.0;
+		return Waited >= 1.5;
+	}
+
+	// ---- 28. fight commitment ----
+	// Once engaged, a bot stays in the fight for a short grace period even if sight is briefly
+	// broken. Players do not drop a duel the instant an enemy steps behind a tree.
+	inline bool KeepFight(double StateAge, double SinceSeen, double SinceHurt, bool bHuman)
+	{
+		if (bHuman)
+			return SinceSeen < 7.0 || StateAge < 16.0 || SinceHurt < 12.0;
+		return SinceSeen < 7.0 || StateAge < 10.0 || SinceHurt < 12.0;
+	}
+
+	// ---- 29. sight: how much of a target a bot takes in, and how fast it notices ----
+	// The numbers the brain uses for vision (BotBrain.h, the perception candidate loop). Pulled out here so the brain and the
+	// tuning harness (tests/bot_sight_tune.cpp) share one implementation. The defaults are the values the brain ships with.
+	struct SightTuning
+	{
+		double FullDeg = 150.0;        // normal view: full strength this far off facing
+		double BehindDeg = 180.0;      // the view fades from full at FullDeg to BehindFloor at this angle
+		double BehindFloor = 0.55;     // strength directly behind (normal view)
+		double AlertFloorBehind = 0.6; // strength directly behind when alert (the alert view fades to this at 180)
+		double NearRange = 900.0;      // inside this: at least NearFloor
+		double NearFloor = 0.35;
+		double CloseRange = 350.0;     // inside this: at least CloseFloor
+		double CloseFloor = 0.6;
+		double PeriRange = 2500.0;     // peripheral: anybody inside this is seen at least at PeriFloor, even behind
+		double PeriFloor = 0.5;
+		double CloseSeenFloor = 0.9;   // inside CloseRange and in plain sight of the eyes: noticed whichever way it faces
+	};
+
+	// Strength (0..1) with which a bot takes in a target at AbsOffDeg degrees off its facing. The brain then multiplies this by how visible
+	// the target is and how fast it notices.
+	inline double ViewField(double AbsOffDeg, bool bAlert, double Distance, bool bCloseSeen, const SightTuning& T = SightTuning{})
+	{
+		double Field;
+
+		if (bAlert)
+			Field = AbsOffDeg <= T.FullDeg ? 1.0 : 1.0 - (1.0 - T.AlertFloorBehind) * (AbsOffDeg - T.FullDeg) / (T.BehindDeg - T.FullDeg);
+		else
+			Field = AbsOffDeg <= T.FullDeg ? 1.0 : (AbsOffDeg <= T.BehindDeg ? 1.0 - (1.0 - T.BehindFloor) * (AbsOffDeg - T.FullDeg) / (T.BehindDeg - T.FullDeg) : T.BehindFloor);
+
+		if (Distance < T.CloseRange)
+			Field = (std::max)(Field, T.CloseFloor);
+		else if (Distance < T.NearRange)
+			Field = (std::max)(Field, T.NearFloor);
+
+		if (Distance < T.PeriRange)
+			Field = (std::max)(Field, T.PeriFloor);
+
+		if (bCloseSeen && Distance < T.CloseRange)
+			Field = (std::max)(Field, T.CloseSeenFloor);
+
+		return Field;
+	}
+
+	// Awareness gained per second. Visible and Field are as above; Boost is the speed/fire boost; Alertness is the bot's own sharpness.
+	inline double NoticeRate(double Visible, double Field, double Boost, double Distance, bool bAlert, double Alertness)
+	{
+		const double NoticeTime = (0.15 + Distance / 3600.0) * (bAlert ? 0.6 : 1.0);
+		return Visible * Field * Boost / NoticeTime * (Alertness > 0.0 ? Alertness : 1.0);
+	}
+
+	// Seconds until a bot that starts from nothing notices a target held still (awareness reaches 1, at a constant rate). Returns MaxSeconds if it never does.
+	inline double SecondsToNotice(double Distance, double AbsOffDeg, bool bAlert, double Visible, double Boost, double Alertness, bool bCloseSeen,
+		const SightTuning& T = SightTuning{}, double MaxSeconds = 30.0)
+	{
+		const double Field = ViewField(AbsOffDeg, bAlert, Distance, bCloseSeen, T);
+		const double Rate = NoticeRate(Visible, Field, Boost, Distance, bAlert, Alertness);
+
+		if (Rate <= 0.0)
+			return MaxSeconds;
+
+		const double Needed = 1.0 / Rate;
+		return Needed <= MaxSeconds ? Needed : MaxSeconds;
 	}
 }

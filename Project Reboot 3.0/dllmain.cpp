@@ -3548,6 +3548,21 @@ DWORD WINAPI Main(LPVOID)
 
     Hooking::MinHook::Hook((PVOID)Addresses::TickFlush, (PVOID)UNetDriver::TickFlushHook, (PVOID*)&UNetDriver::TickFlushOriginal);
     Hooking::MinHook::Hook((PVOID)Addresses::OnDamageServer, (PVOID)ABuildingActor::OnDamageServerHook, (PVOID*)&ABuildingActor::OnDamageServerOriginal);
+
+    // who hurt and who killed each bot, as the engine itself reports it (kill credit)
+    {
+        const uint64 PawnDamage = FindPawnServerEvent(L"OnDamageServer");
+        const uint64 PawnDeath = FindPawnServerEvent(L"OnDeathServer");
+
+        LOG_INFO(LogDev, "Pawn OnDamageServer: 0x{:x}, OnDeathServer: 0x{:x}", PawnDamage ? PawnDamage - __int64(GetModuleHandleW(0)) : 0, PawnDeath ? PawnDeath - __int64(GetModuleHandleW(0)) : 0);
+
+        if (PawnDamage && PawnDeath && PawnDamage != PawnDeath && PawnDamage != Addresses::OnDamageServer)
+        {
+            const bool bDamageHooked = Hooking::MinHook::Hook((PVOID)PawnDamage, (PVOID)BotBrain::PawnOnDamageServerHook, (PVOID*)&BotBrain::PawnOnDamageServerOriginal);
+            const bool bDeathHooked = Hooking::MinHook::Hook((PVOID)PawnDeath, (PVOID)BotBrain::PawnOnDeathServerHook, (PVOID*)&BotBrain::PawnOnDeathServerOriginal);
+            LOG_INFO(LogDev, "Pawn damage/death report hooks: {} / {}", bDamageHooked, bDeathHooked);
+        }
+    }
     
     Hooking::MinHook::Hook((PVOID)Addresses::GetMaxTickRate, Zone_MaxTickRateHook);
     // Hooking::MinHook::Hook((PVOID)Addresses::CollectGarbage, (PVOID)CollectGarbageHook, nullptr);

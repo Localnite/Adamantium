@@ -689,6 +689,25 @@ static inline uint64 FindOnDamageServer()
 	return Addr;
 }
 
+// AFortPawn's OnDamageServer / OnDeathServer. ABuildingActor has events of the same names and its names come first, so this takes the second.
+// The function start comes from the exe's unwind table, not from scanning back for a prologue. Checked on 7.30 only: elsewhere the order of
+// the names and the parameters are unknown, and bots use the old way of working out who killed them.
+static inline uint64 FindPawnServerEvent(const wchar_t* Name)
+{
+	if (Fortnite_Version != 7.30)
+		return 0;
+
+	auto NameRef = FindNameRef(Name, 1, false);
+
+	if (!NameRef)
+		return 0;
+
+	DWORD64 ImageBase = 0;
+	auto Function = RtlLookupFunctionEntry((DWORD64)NameRef, &ImageBase, nullptr);
+
+	return Function ? ImageBase + Function->BeginAddress : 0;
+}
+
 static inline uint64 FindStaticLoadObject()
 {
 	auto Addrr = Memcury::Scanner::FindStringRef(L"STAT_LoadObject", false).Get();

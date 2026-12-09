@@ -386,3 +386,7 @@ Project Reboot 3.0/x64/Release/Project Reboot 3.0.iobj
 *.ifc
 *.pdb
 Build/
+
+# autoimprove loop output (match logs, launcher output)
+autoimprove/runs/
+autoimprove/*.out
