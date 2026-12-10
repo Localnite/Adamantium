@@ -373,7 +373,9 @@ namespace BotRules
 		void Roll(double Now, double Skill, double Random01, double Random02, double Random03)
 		{
 			if (Now < NextAt) return;
-			NextAt = Now + 0.45 + 0.45 * Random01;
+			// held 0.8-1.6 s (was 0.45-0.9): re-rolling twice a second kept the bot's facing moving all the time (iter19a: median turn 22 deg/s in a fight against 10 for the
+			// players in the user's replays); a hand holds its small error and drifts.
+			NextAt = Now + 0.8 + 0.8 * Random01;
 			// Higher skill = smaller error (the old formula grew the error with skill).
 			const double Scale = 0.15 + (100.0 - Skill) / 200.0;
 			X = (Random01 * 2.0 - 1.0) * 14.0 * Scale;

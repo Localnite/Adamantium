@@ -8,6 +8,83 @@ using FortniteReplayReader.Models;
 using Unreal.Core.Models.Enums;
 
 var files = args.Where(a => a.EndsWith(".replay")).ToList();
+if (args.Contains("--aim"))
+{
+    // Aim behaviour of the killer in the last 10 s before an elimination, while the two are within 2500u: how far the facing (pawn yaw, which follows the aim in a fight) is off
+    // the bearing to the victim, and how fast the facing turns. Only samples where both positions are known within 0.3 s.
+    var err = new List<(double e, double d, bool human)>(); var turn = new List<(double r, bool human)>();
+    int fightsUsed = 0;
+    foreach (var f in files)
+    {
+        FortniteReplay r;
+        try { r = new ReplayReader(null, ParseMode.Full).ReadReplay(f); } catch { continue; }
+        var byId = new Dictionary<string, PlayerData>();
+        foreach (var p in r.PlayerData) foreach (var key in new[] { p.EpicId, p.PlayerId, p.BotId }) if (!string.IsNullOrEmpty(key)) byId[key] = p;
+        foreach (var e in r.Eliminations)
+        {
+            if (e.Knocked || e.IsSelfElimination || e.EliminatorInfo == null || e.EliminatedInfo == null) continue;
+            if (!byId.TryGetValue(e.EliminatedInfo.Id ?? "", out var vp) || !byId.TryGetValue(e.EliminatorInfo.Id ?? "", out var kp)) continue;
+            var vs = (vp.Locations ?? new List<PlayerMovement>()).Where(m => m.ReplicatedMovement != null && m.ReplicatedWorldTimeSeconds > 0).OrderBy(m => m.ReplicatedWorldTimeSeconds).ToList();
+            var ks = (kp.Locations ?? new List<PlayerMovement>()).Where(m => m.ReplicatedMovement != null && m.ReplicatedWorldTimeSeconds > 0).OrderBy(m => m.ReplicatedWorldTimeSeconds).ToList();
+            if (vs.Count < 10 || ks.Count < 10) continue;
+            double end = (double)vs.Last().ReplicatedWorldTimeSeconds;
+            bool human = !e.EliminatorInfo.IsBot;
+            int used = 0; double prevYaw = double.NaN, prevT = 0;
+            foreach (var k in ks.Where(m => m.ReplicatedWorldTimeSeconds >= end - 10 && m.ReplicatedWorldTimeSeconds <= end))
+            {
+                double t = (double)k.ReplicatedWorldTimeSeconds;
+                var v = vs.LastOrDefault(m => m.ReplicatedWorldTimeSeconds <= t);
+                if (v == null || t - (double)v.ReplicatedWorldTimeSeconds > 0.3) continue;
+                var kl = k.ReplicatedMovement.Value.Location; var vl = v.ReplicatedMovement.Value.Location;
+                double dx = vl.X - kl.X, dy = vl.Y - kl.Y, d = Math.Sqrt(dx * dx + dy * dy);
+                if (d > 2500 || d < 50) continue;
+                double bearing = Math.Atan2(dy, dx) * 180 / Math.PI;
+                double yaw = k.ReplicatedMovement.Value.Rotation.Yaw;
+                double off = Math.Abs(((yaw - bearing) % 360 + 540) % 360 - 180);
+                err.Add((off, d, human)); ++used;
+                if (!double.IsNaN(prevYaw) && t - prevT >= 0.05 && t - prevT <= 0.35)
+                    turn.Add((Math.Abs(((yaw - prevYaw) % 360 + 540) % 360 - 180) / (t - prevT), human));
+                prevYaw = yaw; prevT = t;
+            }
+            if (used > 5) ++fightsUsed;
+        }
+    }
+    double Q(IEnumerable<double> xs, double p) { var l = xs.OrderBy(x => x).ToList(); return l.Count == 0 ? double.NaN : l[(int)Math.Min(l.Count - 1, p * (l.Count - 1) + 0.5)]; }
+    Console.WriteLine($"fights used {fightsUsed}, aim samples {err.Count}, turn samples {turn.Count}");
+    foreach (var (name, lo, hi) in new[] { ("under 500u", 0.0, 500.0), ("500-1000u", 500.0, 1000.0), ("1000-2500u", 1000.0, 2500.0), ("all", 0.0, 2500.0) })
+    {
+        var es = err.Where(x => x.human && x.d >= lo && x.d < hi).Select(x => x.e).ToList();
+        Console.WriteLine($"humans, facing error {name,-11}: n={es.Count,5} p25 {Q(es, .25),5:F1} median {Q(es, .5),5:F1} p75 {Q(es, .75),5:F1} p90 {Q(es, .9),5:F1}  within 10 deg {100.0 * es.Count(x => x < 10) / Math.Max(1, es.Count),4:F0}%  within 30 deg {100.0 * es.Count(x => x < 30) / Math.Max(1, es.Count),4:F0}%");
+    }
+    var ts2 = turn.Where(x => x.human).Select(x => x.r).ToList();
+    Console.WriteLine($"humans, turn rate deg/s: n={ts2.Count} median {Q(ts2, .5):F0} p75 {Q(ts2, .75):F0} p90 {Q(ts2, .9):F0} p95 {Q(ts2, .95):F0} p99 {Q(ts2, .99):F0}  share over 180 deg/s {100.0 * ts2.Count(x => x > 180) / Math.Max(1, ts2.Count):F0}%");
+    var bs = err.Where(x => !x.human).Select(x => x.e).ToList();
+    Console.WriteLine($"(Epic's own bots in these lobbies, facing error: n={bs.Count} median {Q(bs, .5):F1} p90 {Q(bs, .9):F1})");
+    return;
+}
+if (args.Contains("--probe"))
+{
+    // print the shape of the data the reader gives (to find what aim information there is)
+    var rp = new ReplayReader(null, ParseMode.Full).ReadReplay(files[0]);
+    void Show(Type t, string ind, int depth)
+    {
+        if (depth > 2) return;
+        foreach (var p in t.GetProperties())
+        {
+            Console.WriteLine($"{ind}{p.Name}: {p.PropertyType.Name}{(p.PropertyType.IsGenericType ? "<" + string.Join(",", p.PropertyType.GenericTypeArguments.Select(a => a.Name)) + ">" : "")}");
+            var pt = p.PropertyType.IsGenericType ? p.PropertyType.GenericTypeArguments.Last() : p.PropertyType;
+            if (pt.Namespace != null && (pt.Namespace.StartsWith("FortniteReplayReader") || pt.Namespace.StartsWith("Unreal")) && !pt.IsEnum) Show(pt, ind + "  ", depth + 1);
+        }
+    }
+    Show(rp.PlayerData.First().GetType(), "  ", 0);
+    var withLoc = rp.PlayerData.First(p => p.Locations?.Count > 50);
+    var m = withLoc.Locations[20];
+    Console.WriteLine($"sample: rot={m.ReplicatedMovement?.Rotation} vel={m.ReplicatedMovement?.LinearVelocity} t={m.ReplicatedWorldTimeSeconds}");
+    var ts = withLoc.Locations.Select(l => (double)l.ReplicatedWorldTimeSeconds).Where(t => t > 0).ToList();
+    var gaps = ts.Zip(ts.Skip(1), (a, b) => b - a).OrderBy(x => x).ToList();
+    Console.WriteLine($"samples {ts.Count}, gap median {gaps[gaps.Count / 2]:F3}s p10 {gaps[gaps.Count / 10]:F3} p90 {gaps[gaps.Count * 9 / 10]:F3}");
+    return;
+}
 var csvPath = args.Contains("--csv") ? args[Array.IndexOf(args, "--csv") + 1] : null;
 var rows = new List<string>();
 rows.Add("replay,victim_human,killer_human,duration,start_dist,min_dist,end_dist,killer_zgain,victim_zgain,killer_vert_travel,victim_vert_travel,killer_speed,victim_speed,killer_reversals_ps,victim_reversals_ps,end_dz,vert_energy_ps,build_like");

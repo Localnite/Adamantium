@@ -186,3 +186,77 @@ iter18 (the user's item 2, a farming phase, in its narrow form): a bot farming w
 Sound cuts of farm goals fell (~120 -> 64 / 101), but nothing it was for moved outside the noise (wood at fight start 33 -> 25 with the two matches at 47 and 3, 5+ piece fights 10.2 -> 10.9%), while gun share at 4 min 28 -> 23%, THRASH 109 -> 144 and move flags 491 -> 570
 got worse outside the noise; wall-break cuts of farm goals rose ~220 -> ~380 (bots that keep farming keep cutting their way to props). Survival marks were slightly better but inside the noise. Reverted; the installed DLL is the iter17 state again (storm-edge fix, crash guard, metric fixes).
 Lesson: after the storm-edge fix the farm goal is no longer the bottleneck it was; the remaining cuts (wall-breaks to reach a prop, sounds) are mostly reasonable behaviour. Wood at fight start ~33 and 48% of fights with 40+ wood is where iter17 left it.
+
+## Aim work (user, 2026-12-09: "more accurate to player behaviour, not aimbot; pull from replays"; this round is self-governed)
+Replays (autoimprove/replay, --aim): 83 fights, killer's facing (pawn yaw, which follows the aim in a fight) against the bearing to the victim in the last 10 s within 2500u, samples ~0.1 s:
+real players: facing error median 15.0 / 14.8 / 9.1 deg (under 500u / 500-1000u / 1000-2500u), p75 29 / 26 / 29, p90 54 / 52 / 80, within 30 deg 76 / 79 / 76%; turn rate median 10 deg/s, p75 40, p90 110, p95 180, p99 332.
+Caveat: the camera sits over the right shoulder, so a pawn's yaw can differ from the true aim by a few degrees; the player data is a little wider than true aim error.
+iter19a (one match, telemetry only: TM sum aimtrack measures the same thing for the bots): facing error median 11.3 / 4.8 / 4.3 (p90 77 / 38 / 90), within 30 deg 74 / 88 / 83%; turn median 22, p90 138, p99 484. Hit rate under 500u 32.6%, under 1000u 19.6%, 1000-2000u 5.7%.
+So the bots stare at the enemy at mid and long range (4-5 deg against 9-15) and keep turning all the time (median 22 deg/s against 10): the aim offset (BotRules::AimError) was re-rolled every 0.45-0.9 s and the facing chased it.
+iter20 changes: the aim offset is held 0.8-1.6 s; MaybeScanGlance: in a lull of a fight (nothing fired for 0.6 s, not hit for 1.5 s, enemy 500u+ away and visible) a bot glances 25-70 deg to one side for 0.3-0.7 s every 2.5-6 s, through the existing peek (which also widens what it notices).
+Expect: facing error at mid/far up towards 9-15 deg, turn median down towards 10-15, hit rates about the same (the glances happen only between bursts).
+
+## Big finding (while iter20 ran): bots-only matches had NO floor loot -- every iteration so far was measured on a starved map
+Deaths in iter17a/b + iter19a (294): 172 in Engage (150 of them without a gun), 74 in Retreat (60 without a gun, 63 with the enemy in view), 48 on the Ground; only 6 died with heal items unused. 70% of deaths were unarmed bots.
+Why so few guns: the bots' container scan always found 2461 Tiered_Athena_FloorLoot (and 73 _Warmup) spots still standing, and the log never has "Spawning floor loot". The world setup that spawns floor loot (and sets the vending machines, ammo box / llama rates,
+bus skin) lived inside AFortGameModeAthena::Athena_HandleStartingNewPlayerHook and ran only when the first REAL player joined; bots do not go through that hook. So in the -BOT_TEST runs the map had chests only (25-35 opened a match) and the floor
+held 1-15 guns at any time. In a real match with the user in it, floor loot spawns: gun supply, gunless fights and pickaxe deaths in the loop were artefacts of the test setup.
+Fix (built, installed after iter20): the block moved unchanged into AFortGameModeAthena::SetupWorldOnce (same once-per-listen guard), called from the player hook as before and from BotBrain RefreshShared (after 3 s), whichever comes first.
+Every loot / fight / survival number will shift: the first series with it (iter21) is a NEW BASELINE; do not compare loot or fight metrics across it. Watch BotPerf (thousands more pickups for the 0.5 s pickup scan) and for hangs during the spawn (HANGLOG / breadcrumbs FloorLoot:*).
+
+## iter20 (two matches, 1247 s each, no crash) -- aim offset held 0.8-1.6 s + scan glances in fight lulls
+Against iter19a (one match): facing error 500-1000u median 4.8 -> 6.35 deg, p90 38 -> 61, within 30 deg 88 -> 78% (players: 15, 52, 79%: the spread now matches, the median is still tight); far median 4.3 -> 4.45 (players 9.1).
+Turn rate got LESS human: median 22 -> 25.5 (players 10, but their median is pulled down by whole-degree yaw quantization in the replays), p90 138 -> 196, p99 484 -> 546 (players 110 / 330): the glances snapped at the body-turn rate.
+Reaction median 0.71 -> 0.94 s (outside noise, worse): a glance could come before the first shot. Survival 125/245/485 s 48/36/23 -> 59/49.5/32.5 (outside noise against a single run; iter17 was 49.5/38.5/27); move flags 484 -> 635 (worse); hit rate 1000-2000u 5.7 -> 8.6%.
+iter21 = floor loot (SetupWorldOnce, see above) + two glance fixes: a glance turns at the hand's aim speed (TurnRate*1.3) with easing instead of the body-turn snap, and only after the bot has fired in this fight. NEW BASELINE for loot/fight/survival numbers.
+
+## iter21 (two matches, 1237 s and 1278 s, no crash) -- NEW BASELINE: floor loot spawns in bots-only matches (first pass: 147 warmup + 637 island spots, 34 ms) + glance fixes
+Against iter20: gun share at 4 min 25% -> 60%, fights without a gun 41% -> 33%, pickaxe deaths 52% -> 41% (gun deaths now the largest cause), closest approach in gun fights 557 -> 493u, reaction median 0.94 -> 0.81 s (the glance-before-first-shot fix), move flags 635 -> 526,
+bot code per frame 2.4 -> 1.3 ms (floor_guns_on_map ~330). Survival 59/49.5/32.5 -> 53/39/24 at 125/245/485 s: armed bots kill each other faster. A real lobby keeps ~70% of players three minutes after the bus (the governor's own comment); here it is ~40% at 245 s: early-game pacing is the next intelligence item.
+Aim (glance turn now eased): turn p90 196 -> 157, p99 546 -> 513 (players 110 / 330), facing mid median 5.35 (players 15; part of that gap is the shoulder camera offset in the replay data), within 30 deg 71 / 78 / ~80% (players 76 / 79 / 76: matched).
+Still open on floor loot: only 637 of ~3100 island spots spawn in the first pass; the rest belong to sublevels that stream in later (also in a real match). iter22 adds SpawnLateFloorLoot every 15 s for the first 5 minutes.
+
+## iter22 (two matches, 1227 s and 1247 s, no crash) -- late floor-loot pass (SpawnLateFloorLoot: 436 first-pass spots, then 1555 + 463 more as town sublevels streamed in; ~1160 floor guns on the map)
+Against iter21 (first pass only): fights without a gun 33% -> 24%, pickaxe deaths 41% -> 29%, gun share at 4 min 60% -> 66%, hit rate under 1000u 20.5% -> 24.3% (now inside its target), closest approach in gun fights 493 -> 476u, survival at 485 s 24 -> 27.5 (all outside noise).
+Costs: bot code per frame 1.3 -> 2.7 ms (more pickups to scan; fine), move flags 526 -> 598, reaction 0.81 -> 0.85 s. Deaths within 60 s of landing unchanged (44 -> 42.5): the landing cull is now mostly gun fights at crowded POIs (Diner 8-13 bots, City 10-12).
+iter23: "gun first": an unarmed bot with a visible gun nearer than the enemy (and within 1000u), enemy beyond 250u, takes the gun instead of engaging with the pickaxe (the Ground-state engage check ran before the loot logic).
+
+## iter23 (two matches, 1247 s and 1157 s, no crash) -- gun first (an unarmed bot takes a visible gun nearer than the enemy instead of charging with the pickaxe)
+Against iter22: gun share at 4 min 66% -> 73%, pickaxe deaths 29% -> 21.6%, deaths while retreating 30 -> 20 (outside noise); unarmed deaths in Engage 38 -> 34, 5+ piece fights 9.3 -> 11.7%, survival at 485 s 27.5 -> 30 (inside noise).
+Worse (outside noise): reaction median 0.85 -> 0.94 s (likely the armed-reaction clock catching bots that have just picked up a gun and are still equipping it: not verified), closest approach in gun fights 476 -> 527u. Kept.
+iter24: weaving retreat (heading swings +-35 deg every 0.35-0.8 s and a jump every 0.7-1.4 s while hit in the last 2.5 s with the shooter in view); digest metrics deaths_in_retreat, deaths_unarmed_engage.
+
+## iter24 (two matches, 1317 s and 1227 s, no crash) -- weaving retreat -- REVERTED
+Deaths while retreating 20 (iter23) -> 27.5 (outside noise, back at iter22's 30), pickaxe deaths 21.5 -> 32% (noisy: 38 / 26), closest approach 527 -> 557u; better: reaction 0.94 -> 0.82 s, survival at 965 s 3 -> 6, storm deaths 14.4 -> 11.9%. No sign the weave saves retreating bots (zig-zagging
+probably keeps them in the line of fire longer). Reverted.
+iter25: landing cap: at most 8 bots per POI (the capacity formula never bound for the big towns: Diner / City drew 8-13). (A first iter25 start was stopped: the weave revert script had failed its final check and the weave was still in that build; fixed and restarted.)
+
+## iter25 (two matches, 1318 s and 1147 s, no crash) -- landing cap 8 per POI (iter23 as baseline: iter24's weave was reverted)
+The cap binds (Lab / Junkyard / Diner at 8, Motel 6). Deaths within 60 s of landing 42 -> 40.5, survival marks, pickaxe deaths, unarmed deaths in Engage: all inside noise. Outside noise: reaction 0.94 -> 0.78 s (better), storm deaths 14.4 -> 13.0%, deaths in retreat 20 -> 25.5 and
+closest approach 527 -> 561u (worse; iter23's 20 retreat deaths look like the low outlier: iter22 had 30, iter24 27.5). Neutral: kept (one line, plausible spread).
+Found while it ran: half of all fights end at exactly 8.0-8.5 s (iter24: 249 of 515). Cause: the governor's "let the other one go" rule in DecideEngage (not hurt for 12 s, fight older than 8 s, governor < 0.2, which it is for most of a match) dropped bot-vs-bot
+fights that were still under way. iter26: that rule only drops a stalled fight (no shot for 6 s, enemy out of sight for 1.5 s).
+
+## iter26 (two matches, 1097 s and 1217 s, no crash) -- the governor only drops a STALLED bot-vs-bot fight (no shot for 6 s, enemy out of sight 1.5 s)
+Against iter25: fight length median 8.4 -> 10.4 s (target 9-20 met; fights ending at 8.0-8.5 s 50% -> 23%), closest approach in gun fights 561 -> 489u, move flags 583 -> 492, struggles 502 -> 335, low-health events 200 -> 182, deaths in a re-entered fight 14 -> 7.5,
+unarmed deaths in Engage 35.5 -> 31, survival at 485 s 26.5 -> 30 (all outside noise). Worse: deaths while retreating 25.5 -> 32, pickaxe deaths 23 -> 31%, hit rate under 1000u 25.3 -> 20% (longer fights, more awkward shots). Kept: fights now run their course.
+iter27: memory of the fight it ran from (Brain.RetreatedFrom / RetreatedAt, set when ShouldFlee sends it to Retreat): for 45 s, while under 60 health, that enemy is not re-engaged (within 15 m the bot keeps retreating, at 3 m it fights); new digest metric deaths_reentered_fight.
+
+## iter27 (two matches, 1248 s and 1267 s, no crash) -- memory of the fight it ran from (no rematch for 45 s while under 60 health) -- REVERTED
+Deaths in a fight re-entered within 30 s of a retreat 7.5 -> 19 (outside noise, the opposite of the aim): keeping the bot in Retreat runs it into DecideRetreat's "nowhere left to run: turn and fight" (7 s in Retreat, enemy within 900u) and BotMemory fired only 6-20 times a match.
+Reaction 0.82 -> 1.14 s and unarmed deaths in Engage 31 -> 39.5 worse (outside noise); deaths while retreating 32 -> 22.5 and low-health events 182 -> 170 better. The two matches were far apart (players left at 245 s: 26 and 57), so this is noisy, but nothing it aimed at improved. Reverted.
+iter28: retreat walls: retreating under fire (hit in the last 2 s, shooter in view, 250u+ away) puts a wall toward the shooter every 1.0-1.8 s from 10 wood (MaybeBuild, before its 20-wood gate).
+
+## iter28 (two matches, 1107 s and 1198 s, no crash) -- retreat walls (a wall toward the shooter every 1.0-1.8 s while retreating under fire, from 10 wood)
+Against iter26 (iter27 reverted): survival at 125 / 245 s 50 / 38 -> 63 / 47.5 (outside noise), 485 / 725 s 30 / 12.5 -> 35 / 16.5 (inside), pickaxe deaths 31 -> 23%; deaths while retreating 32 -> 28.5 (inside noise).
+Worse (outside noise): struggles 335 -> 579, move flags 492 -> 683, deaths in a re-entered fight 7.5 -> 17, low-health events 182 -> 211 (more bots survive hurt). The walls fence bots in.
+iter29: the same with a wall every 2.0-3.0 s and at most three per retreat.
+
+## iter29 (two matches, 1217 s and 1097 s, no crash) -- retreat walls toned down (every 2-3 s, at most three per retreat)
+Against iter26: survival at 125 / 245 / 485 s 50 / 38 / 30 -> 64 / 49.5 / 36 (outside noise; iter28 63 / 47.5 / 35, so the gain holds), pickaxe deaths 31 -> 24%. Still worse: struggles 335 -> 546, move flags 492 -> 651 (iter28 683), deaths in a re-entered fight 7.5 -> 13.5, reaction 0.82 -> 0.94 s,
+closest approach 489 -> 558u. Deaths while retreating did NOT fall (32 -> 33.5): the survival gain is likely the walls blocking attackers in general, not the retreating bot being saved. Kept (survival is a project goal; the movement cost is down from iter28 and close to iter23-25's 580).
+iter30: shot spread x0.9 under 800u (hit rate under 1000u ~20% since iter26, target 22-40%).
+
+## iter30 (two matches, 1127 s and 1178 s, no crash) -- shot spread x0.9 under 800u
+Against iter29: hit rate under 1000u 20.9 -> 24.2% (inside its 22-40% target again), fight length 10.05 -> 10.55 s, move flags 651 -> 626, deaths while retreating 33.5 -> 30.5, storm deaths 21.7 -> 16.5% (outside noise, better);
+under 500u 48.9 -> 42.2% (the shot mix moved), survival at 125 / 245 s 64 / 49.5 -> 58.5 / 47 (outside noise, worse, but still far above iter26's 50 / 38). Kept.

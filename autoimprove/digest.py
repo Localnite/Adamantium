@@ -28,6 +28,9 @@ TARGETS = {
     "fight_builds_5plus_pct": ("min", 15, None, "fights that placed 5+ pieces %"),
     "fight_gunless_pct": ("max", None, 35, "fights that started without a gun %"),
     "gun_hit_lt1000_pct": ("range", 22, 40, "gun hit rate under 1000u %"),
+    "aim_mid_median": ("range", 8, 22, "facing error 500-1000u (median) deg; real players ~15"),
+    "aim_close_within30": ("range", 65, 90, "facing within 30 deg under 500u %; real players ~76"),
+    "aim_turn_p99": ("min", 220, None, "turn rate p99 deg/s (flicks); real players ~330"),
     "gun_hit_lt2000_pct": ("range", 8, 20, "gun hit rate 1000-2000u %"),
     "gun_fight_closest_median": ("max", None, 450, "closest approach in a gun fight (median), u; real players ~230"),
     "fight_with_mats_pct": ("min", 60, None, "fights that started with 40+ materials %"),
@@ -124,7 +127,11 @@ def main():
                 if mm:
                     left_curve.append((int(mm.group(1)), int(mm.group(3))))
             elif text.startswith("BotReport: death"):
-                other["death"].append(parse_kv(text) | {"_raw": text})
+                other["death"].append(parse_kv(text) | {"_raw": text, "_wall": w})
+            elif text.startswith("BotBrain #") and " -> " in text:
+                bm = re.match(r"BotBrain #(\d+) (\w+) -> (\w+)", text)
+                if bm:
+                    other["trans"].append((w, int(bm.group(1)), bm.group(2), bm.group(3)))
             elif text.startswith("BotStormStuck #"):
                 other["stormstuck"].append(text)
             elif text.startswith("BotUnstick #"):
@@ -414,11 +421,34 @@ def main():
     metrics["deaths_fall_pct"] = round(100.0 * cause["fall"] / total_deaths, 1)
     metrics["deaths_vehicle"] = cause["quad crash"] + cause["vehicle"] + cause["shopping cart"]
 
+    # died in a fight it went back into within 30 s of running from one (memory: iter25 had 13-15 a match)
+    trans_by = collections.defaultdict(list)
+    for w0, b0, frm, to in other["trans"]:
+        trans_by[b0].append((w0, frm, to))
+    death_wall = {}
+    for d in deaths:
+        vm = re.match(r"#(\d+)", d.get("victim", ""))
+        if vm:
+            death_wall[int(vm.group(1))] = d.get("_wall")
+    reentered = 0
+    for b0, dw in death_wall.items():
+        if dw is None:
+            continue
+        last = [t for t in trans_by.get(b0, []) if t[0] <= dw]
+        if last and last[-1][2] == "Engage":
+            ends = [t[0] for t in last if t[1] == "Retreat"]
+            if ends and last[-1][0] - max(ends) <= 30:
+                reentered += 1
+    metrics["deaths_reentered_fight"] = reentered
+    emit(f"- died in a fight re-entered within 30 s of a retreat: {reentered}")
+
     # what the bot was doing when it died (TM death)
     td = [kv for kv, _ in tm["death"]]
     if td:
         states = collections.Counter(kv.get("state", "?") for kv in td)
         emit(f"- state at death (n={len(td)}): " + ", ".join(f"{k} {v}" for k, v in states.most_common()))
+        metrics["deaths_in_retreat"] = states.get("Retreat", 0)
+        metrics["deaths_unarmed_engage"] = sum(1 for kv in td if kv.get("state") == "Engage" and kv.get("gun") == "false")
         emit(f"- died in the storm {sum(1 for kv in td if kv.get('storm') == 'true')}, while airborne {sum(1 for kv in td if kv.get('air') == 'true')}, "
              f"with no gun {sum(1 for kv in td if kv.get('gun') == 'false')}, with a heal item {sum(1 for kv in td if num(kv.get('heal_items')) > 0)}")
         landed = [num(kv.get("landed_ago")) for kv in td if num(kv.get("landed_ago"), -1) >= 0]
@@ -437,6 +467,17 @@ def main():
             metrics["gun_hit_lt1000_pct"] = round(100 * (h5 + h10) / max(n5 + n10, 1), 1)
             metrics["gun_hit_lt2000_pct"] = round(100 * h20 / max(n20, 1), 1)
             emit(f"- gun hit rate by range: under 500u {metrics['gun_hit_lt500_pct']}% ({h5}/{n5}), under 1000u {metrics['gun_hit_lt1000_pct']}% ({h5 + h10}/{n5 + n10}), 1000-2000u {metrics['gun_hit_lt2000_pct']}% ({h20}/{n20})")
+
+    # ---- aim tracking: facing error against the bearing to a visible enemy in a fight, and turn rate (the replay tool measures the same for real players) ----
+    at = [kv for kv, raw in tm["sum"] if kv.get("_sub") == "aimtrack"]
+    if at:
+        a = at[-1]
+        emit(f"- aim tracking (armed, in a fight, enemy visible): facing error median close {a.get('close_median')} / mid {a.get('mid_median')} / far {a.get('far_median')} deg (p90 {a.get('close_p90')} / {a.get('mid_p90')} / {a.get('far_p90')}), "
+             f"within 30 deg {a.get('close_within30')} / {a.get('mid_within30')} / {a.get('far_within30')}%; turn rate median {a.get('turn_median')} p90 {a.get('turn_p90')} p99 {a.get('turn_p99')} deg/s "
+             f"[real players: median 15 / 15 / 9, p90 54 / 52 / 80, within 30 deg 76 / 79 / 76%; turn median 10, p90 110, p99 330]")
+        for key in ("close_median", "mid_median", "far_median", "close_within30", "mid_within30", "turn_p90", "turn_p99", "turn_median"):
+            if key in a and num(a[key], -1) >= 0:
+                metrics["aim_" + key] = num(a[key])
 
     # ---- storm, landing, noticing, vehicles (TM sum ...) ----
     def last_sum(sub):

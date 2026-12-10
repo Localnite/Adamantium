@@ -554,6 +554,9 @@ struct BotBrainState
 	float NearTarget = 0.0f, NearBest = 1e9f, NearSince = 0.0f;
 	float NextFightJump = 0.0f;
 	float NextPeek = 0.0f;
+	float NextRetreatWall = 0.0f;    // retreating under fire: when the next wall behind it is due
+	int RetreatWalls = 0;            // walls put up in this retreat (at most three)
+	float NextScanGlance = 0.0f;  // a look around in a lull of the fight (see MaybeScanGlance)
 	FVector ThirdPartyPos{};           // where a shot from somebody other than the current target came from
 	float ThirdPartyAt = -100.0f;
 	float PanicShakeUntil = 0.0f;      // unarmed and stared down: shiver/crouch and shake the head
@@ -783,6 +786,7 @@ struct BotObservation
 
 	// loot worth walking to
 	bool bHasPickup = false;
+	bool bPickupIsGun = false;   // the loot it would walk to is a gun (not a heal)
 	FVector PickupPos{};
 	AFortPickup* PickupPtr = nullptr;
 };
@@ -4613,6 +4617,7 @@ namespace BotBrain
 		bool bInStorm = false;
 		float StormEnter = -1.0f, StormHp0 = 0.0f, StormSecs = 0.0f;
 		int StormLogs = 0;
+		float LastAimYaw = 0.0f, LastAimYawT = -1.0f;   // facing in the last fight decision (turn rate telemetry)
 		std::deque<std::array<float, 4>> Trail;   // t, x, y, z every 2 s, the last ~200 s: what a storm snapshot shows of where the bot came from
 		float NextTrail = 0.0f;
 		bool bSnapped = false;
@@ -4630,6 +4635,7 @@ namespace BotBrain
 	inline std::vector<float> gTelAirSecs, gTelFirstGun;
 	inline int gTelVehWalks = 0, gTelVehBoards = 0, gTelVehAbandons = 0;
 	inline double gTelVehSecs = 0.0, gTelVehDist = 0.0;
+	inline std::vector<float> gTelAimErr[3], gTelTurnRate;   // facing error against the bearing to a visible enemy in a fight (under 500u / 500-1000u / 1000-2500u), and turn rate (deg/s)
 	inline std::map<std::string, std::pair<int, int>> gTelFarmByProp; // prop type -> (goals that gained wood, goals that reached it and gained none)
 	struct FarmCut { int N = 0, Reached = 0; double Secs = 0.0; };
 	inline std::map<std::string, FarmCut> gTelFarmCuts;   // what took a farm goal away: state / goal kind it became -> how often, how often it had reached the prop, seconds it had lasted
@@ -4836,6 +4842,29 @@ namespace BotBrain
 			T.FightMelee += Action.bAttackMelee ? 1 : 0;
 			T.FightMinDist = (std::min)(T.FightMinDist, Obs.bHasEnemy ? Obs.EnemyDist : T.FightMinDist);
 			T.FightBuilds += (int)Action.Pieces.size() + (Action.bBuildWall ? 1 : 0) + (Action.bBoxUp ? 1 : 0);
+		}
+
+		// ---- aim: where the body faces against where the enemy is (the replays measure the same for real players: pawn yaw follows the aim in a fight) ----
+		if (Brain.State == EBotBrainState::Engage && Obs.bHasGun && Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist > 50.0f && Obs.EnemyDist < 2500.0f && Obs.SelfPawn)
+		{
+			const float FaceYaw = GetActorYaw((AActor*)Obs.SelfPawn);
+			const float Bearing = std::atan2(Obs.EnemyPos.Y - Obs.Pos.Y, Obs.EnemyPos.X - Obs.Pos.X) * RadToDeg;
+			auto& Bucket = gTelAimErr[Obs.EnemyDist < 500.0f ? 0 : (Obs.EnemyDist < 1000.0f ? 1 : 2)];
+
+			if (Bucket.size() < 40000)
+				Bucket.push_back(std::fabs(NormalizeAngle(FaceYaw - Bearing)));
+
+			const float Dt = Now - T.LastAimYawT;
+
+			if (T.LastAimYawT > 0.0f && Dt >= 0.05f && Dt <= 0.35f && gTelTurnRate.size() < 40000)
+				gTelTurnRate.push_back(std::fabs(NormalizeAngle(FaceYaw - T.LastAimYaw)) / Dt);
+
+			T.LastAimYaw = FaceYaw;
+			T.LastAimYawT = Now;
+		}
+		else
+		{
+			T.LastAimYawT = -1.0f;
 		}
 
 		// ---- a farm goal that something else took away ----
@@ -5214,6 +5243,21 @@ namespace BotBrain
 			LOG_INFO(LogBots, "TM sum farm picks={} switched_while_standing={} props_finished={} timed_out={} never_got_there={} reached_no_gain={} gains={} wood_gained={}", gTelFarmPicks, gTelFarmSwitched, gTelFarmDestroyed, gTelFarmTimedOut, gTelFarmUnreached, gTelFarmNoGain, gTelFarmGains, gTelFarmWood);
 		}
 
+		if (!gTelAimErr[0].empty() || !gTelAimErr[1].empty() || !gTelAimErr[2].empty())
+		{
+			auto Q = [](std::vector<float> V, float P) { if (V.empty()) return -1.0f; std::sort(V.begin(), V.end()); return V[(size_t)(P * (V.size() - 1) + 0.5f)]; };
+			auto Within = [](const std::vector<float>& V, float Deg) { size_t N = 0; for (float X : V) N += X < Deg ? 1 : 0; return V.empty() ? -1.0f : 100.0f * N / V.size(); };
+			static const char* Names[3] = { "close", "mid", "far" };
+			std::string Line;
+
+			for (int b = 0; b < 3; ++b)
+				Line += std::format(" {}_n={} {}_median={:.1f} {}_p75={:.1f} {}_p90={:.1f} {}_within10={:.0f} {}_within30={:.0f}", Names[b], gTelAimErr[b].size(), Names[b], Q(gTelAimErr[b], 0.5f), Names[b], Q(gTelAimErr[b], 0.75f),
+					Names[b], Q(gTelAimErr[b], 0.9f), Names[b], Within(gTelAimErr[b], 10.0f), Names[b], Within(gTelAimErr[b], 30.0f));
+
+			Line += std::format(" turn_n={} turn_median={:.0f} turn_p75={:.0f} turn_p90={:.0f} turn_p95={:.0f} turn_p99={:.0f}", gTelTurnRate.size(), Q(gTelTurnRate, 0.5f), Q(gTelTurnRate, 0.75f), Q(gTelTurnRate, 0.9f), Q(gTelTurnRate, 0.95f), Q(gTelTurnRate, 0.99f));
+			LOG_INFO(LogBots, "TM sum aimtrack{}", Line);
+		}
+
 		if (!gTelFarmCuts.empty())
 		{
 			std::vector<std::pair<std::string, FarmCut>> Cuts(gTelFarmCuts.begin(), gTelFarmCuts.end());
@@ -5290,6 +5334,23 @@ namespace BotBrain
 
 	inline void RefreshShared(float Now, AFortGameModeAthena* GameMode)
 	{
+		// The world setup a joining player triggers (floor loot, vending machines, bus skin) never ran in a bots-only match: the bots played on a map without floor
+		// loot (2461 floor-loot spots left unspawned, 1-15 guns on the floor at any time, 70% of deaths unarmed). The guard inside makes this a no-op after the first call
+		// per listen, whoever gets there first (a real player joining, or this).
+		if (GameMode && Now > 3.0f)
+			AFortGameModeAthena::SetupWorldOnce(GameMode);
+
+		// and the floor-loot spots of the town sublevels that stream in after it (every 15 s for the first five minutes; a pass with nothing new costs one actor query)
+		{
+			static float NextLateLoot = 15.0f;
+
+			if (GameMode && Now >= NextLateLoot && Now < 300.0f)
+			{
+				NextLateLoot = Now + 15.0f;
+				AFortGameModeAthena::SpawnLateFloorLoot(GameMode);
+			}
+		}
+
 		LogBotStats(Now);
 		TelLogSummary(Now);
 		ScanProjectiles(Now);
@@ -6912,6 +6973,7 @@ namespace BotBrain
 
 					BestValue = Value;
 					Obs.bHasPickup = true;
+					Obs.bPickupIsGun = Pickup.Kind == EBotItemKind::Gun;
 					Obs.PickupPos = Pickup.Pos;
 					Obs.PickupPtr = Pickup.Pickup;
 				}
@@ -9910,7 +9972,10 @@ namespace BotBrain
 
 		// the lobby is thinning out too fast and nobody has hurt this bot: it lets the other one go
 		// (the governor paces bot-against-bot fights; a real player is never let go because of it)
-		if (!Obs.bEnemyIsHuman && Obs.Governor < 0.2f && Obs.Now - Brain.HurtAt > 12.0f && Obs.Now - Brain.StateSince > 8.0f && Obs.Health + Obs.Shield > 70.0f)
+		// Only a fight that has stalled: no shot for 6 s and the enemy out of sight. The governor sits near 0 for most of a match, and without that condition this cut half of
+		// all fights at exactly 8 s (iter24: 249 of 515 fights lasted 8.0-8.5 s, real players' last ~12 s), two bots trading shots and then walking away from each other.
+		if (!Obs.bEnemyIsHuman && Obs.Governor < 0.2f && Obs.Now - Brain.HurtAt > 12.0f && Obs.Now - Brain.StateSince > 8.0f && Obs.Health + Obs.Shield > 70.0f
+			&& Obs.Now - Brain.LastShotTime > 6.0f && Obs.Now - Brain.EnemyLastSeen > 1.5f)
 		{
 			Brain.IgnoreUntil = Obs.Now + RandRange(10.0f, 20.0f);
 			Brain.IgnoredAtDist = Obs.EnemyDist;
@@ -11471,6 +11536,23 @@ namespace BotBrain
 		// Players build while falling over small dips too (this map keeps bots in MOVE_Falling a lot),
 		// so allow it as long as there is enough wood for a piece. Syndicate's combat builder only
 		// requires a paid commit, not a particular movement mode.
+		// Retreating under fire: a wall toward the shooter every 1.0-1.8 s, from 10 wood (one wall). A third of all deaths (iter26: 32 a match) were bots shot while running
+		// away in the open, median 665u; a player throws walls behind them as they go. This runs before the 20-wood gate below so the last piece of wood still buys cover.
+		// iter28 (a wall every 1.0-1.8 s): survival at 125 / 245 s 50 / 38 -> 63 / 47.5, but struggles 335 -> 579 and move flags 492 -> 683: the bots fenced themselves (and others)
+		// in. So: one every 2.0-3.0 s and at most three per retreat.
+		if (Brain.State != EBotBrainState::Retreat)
+			Brain.RetreatWalls = 0;
+
+		if (Brain.State == EBotBrainState::Retreat && Brain.RetreatWalls < 3 && !Brain.bRampPlan && (Obs.MovementMode == 1 || Obs.MovementMode == 3) && Obs.WoodCount >= 10
+			&& Obs.Now - Brain.HurtAt < 2.0f && Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist > 250.0f && Obs.Now >= Brain.NextRetreatWall)
+		{
+			Brain.NextRetreatWall = Obs.Now + RandRange(2.0f, 3.0f);
+			++Brain.RetreatWalls;
+			Action.bBuildWall = true;
+			Action.BuildToward = Obs.EnemyPos;
+			return;
+		}
+
 		if (Brain.bRampPlan || (Obs.MovementMode != 1 && Obs.MovementMode != 3) || Obs.WoodCount < 20)
 			return;
 
@@ -11823,6 +11905,33 @@ namespace BotBrain
 			LOG_INFO(LogBots, "BotAware #{} glances at a third party {:.0f}u away while fighting", Id, Dist2D(Brain.ThirdPartyPos, Obs.Pos));
 	}
 
+	// A player in a fight does not stare at one enemy: between bursts they look around (for a third party, at their builds, at where they will go). The replays of the
+	// user's own matches put the players' facing a median 15 degrees off the bearing to the enemy they went on to kill (p75 26, p90 52, at 500-1000u); the bots stared at it
+	// (median 4.8, p90 38). So in a lull - nothing fired for 0.6 s, not just hit - a bot glances 25-70 degrees to one side for 0.3-0.7 s every 2.5-6 s. It uses the peek
+	// the third-party glance uses (Apply turns the view there), so the wider look also feeds what it notices.
+	inline void MaybeScanGlance(BotBrainState& Brain, const BotObservation& Obs, int Id)
+	{
+		if (Brain.State != EBotBrainState::Engage || !Obs.bHasEnemy || !Obs.bEnemyVisible || Obs.EnemyDist < 500.0f || Obs.Now < Brain.PeekUntil + 0.3f)
+			return;
+
+		if (Brain.NextScanGlance <= 0.0f || Obs.Now - Brain.StateSince < 1.0f)
+		{
+			if (Brain.NextScanGlance <= 0.0f || Brain.NextScanGlance < Obs.Now)
+				Brain.NextScanGlance = Obs.Now + RandRange(2.0f, 5.0f);
+			return;
+		}
+
+		// only once it has opened fire in this fight (a glance before the first shot delayed the reaction: iter20 median 0.71 -> 0.94 s), and not while trading shots
+		if (Obs.Now < Brain.NextScanGlance || Obs.Now - Brain.HurtAt < 1.5f || Obs.Now - Brain.LastShotTime < 0.6f || Brain.LastShotTime < Brain.StateSince)
+			return;
+
+		Brain.NextScanGlance = Obs.Now + RandRange(2.5f, 6.0f);
+		const float ToEnemy = std::atan2(Obs.EnemyPos.Y - Obs.Pos.Y, Obs.EnemyPos.X - Obs.Pos.X) * RadToDeg;
+		Brain.PeekYaw = NormalizeAngle(ToEnemy + ((rand() & 1) ? 1.0f : -1.0f) * RandRange(25.0f, 70.0f));
+		Brain.PeekUntil = Obs.Now + RandRange(0.3f, 0.7f);
+		Brain.NextPeek = (std::max)(Brain.NextPeek, Brain.PeekUntil + 0.5f);
+	}
+
 	inline BotAction Decide(BotBrainState& Brain, const BotObservation& Obs, int Id)
 	{
 		BotAction Action;
@@ -11841,7 +11950,10 @@ namespace BotBrain
 		UpdateOpponentModel(Brain, Obs);
 
 		if (Brain.BuildQueue.empty())
+		{
 			MaybeThirdPartyPeek(Brain, Obs, Action, Id);
+			MaybeScanGlance(Brain, Obs, Id);
+		}
 
 		// A badly hurt bot with a quad nearby drives off instead of fighting to the death.
 		if (!Brain.RideVehicle && Obs.bHasEnemy && Obs.Health + Obs.Shield < 45.0f
@@ -12082,7 +12194,13 @@ namespace BotBrain
 			const bool bEnemyAtHand = Obs.bHasEnemy && Obs.bEnemyVisible && ((Obs.bEnemyIsHuman && Obs.EnemyDist < 800.0f) || Obs.EnemyDist < 600.0f
 				|| (Obs.bHasGun && Obs.bEnemyShootable && Obs.EnemyDist < 1500.0f));
 
-			if ((!Brain.bBreaking || bEnemyAtHand) && Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist < (bProvoked ? EngageRange : Range) && Obs.MovementMode == 1 && (bProvoked || Obs.Now >= Brain.IgnoreUntil))
+			// No gun, a gun in sight that is nearer than the enemy, and the enemy not yet at arm's length: get the gun first instead of charging with the pickaxe (now that the
+			// map has floor loot, the gun is usually a few steps away; 42-46 of 98 deaths in iter21 came within a minute of landing, mostly pickaxe brawls). The walking
+			// logic below takes the pickup (bAllowPickup already lets an unarmed bot grab a close one under threat).
+			const bool bGunFirst = !Obs.bHasGun && Obs.bHasPickup && Obs.bPickupIsGun && Obs.bHasEnemy && Obs.EnemyDist > 250.0f
+				&& Dist2D(Obs.Pos, Obs.PickupPos) < (std::min)(Obs.EnemyDist, 1000.0f);
+
+			if (!bGunFirst && (!Brain.bBreaking || bEnemyAtHand) && Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist < (bProvoked ? EngageRange : Range) && Obs.MovementMode == 1 && (bProvoked || Obs.Now >= Brain.IgnoreUntil))
 			{
 				Brain.EnemyLastPos = Obs.EnemyPos;
 				Brain.EnemyLastSeen = Obs.Now;
@@ -12205,7 +12323,9 @@ namespace BotBrain
 		auto Capacity = [&](int i) -> int {
 			const float D = Dist2D(gPois[i].Center, MapCenter);
 			const float Centrality = D < 40000.0f ? 1.6f : D < 70000.0f ? 1.0f : 0.6f;
-			return (int)((std::max)(2.0f, (float)(std::max)(4, gPois[i].Count / 3) * Centrality * gPois[i].PopWeight));
+			// at most 8 bots per POI: the big towns' capacity (containers / 3 x centrality x popularity) never bound, so Diner and City drew 8-13 bots each and 42-46 of 98 deaths
+			// came within a minute of landing (iter21-23). A hot drop is still a hot drop at 8.
+			return (std::min)(8, (int)((std::max)(2.0f, (float)(std::max)(4, gPois[i].Count / 3) * Centrality * gPois[i].PopWeight)));
 		};
 
 		auto Landed = [&](int i) -> int {
@@ -13503,6 +13623,8 @@ namespace BotBrain
 
 		if (Horizontal > 800.0f)
 			Sigma *= (std::max)(0.5f, std::sqrt(800.0f / Horizontal));
+		else
+			Sigma *= 0.9f; // under 800u: since fights run their course (iter26) the hit rate under 1000u sat at ~20%, under the 22-40% the players' numbers suggest
 
 		// a target crossing the view is hard to stay on
 		if (!Brain.AimTrack.empty() && Brain.AimTrackPawn == (void*)Target)
@@ -15920,8 +16042,10 @@ namespace BotBrain
 			const bool bAimingAtSomeone = !bPeeking && Brain.AimTarget && Now - Brain.AimTargetTime < 0.6f;
 			// in danger the gun swings and settles on the target about 80% faster
 			const float DangerTurn = bAimingAtSomeone && InDanger(Brain, Now) ? 1.8f : 1.0f;
-			const float Step = (bAimingAtSomeone ? TurnRate(Skill) * DangerTurn : gBodyTurnDeg) * Dt;
-			const float Ease = bAimingAtSomeone ? 1.0f - std::exp(-AimSettleRate(Skill) * DangerTurn * Dt) : 1.0f;   // share of the remaining gap closed this tick
+			// a glance (third party, or a look around in a lull) turns at the hand's own speed and eases, like the aim does: at the body-turn rate it snapped there and back
+			// (iter20: turn rate p90 138 -> 196 deg/s, p99 484 -> 546, against 110 / 330 for the players in the replays)
+			const float Step = (bAimingAtSomeone ? TurnRate(Skill) * DangerTurn : (bPeeking ? TurnRate(Skill) * 1.3f : gBodyTurnDeg)) * Dt;
+			const float Ease = (bAimingAtSomeone || bPeeking) ? 1.0f - std::exp(-AimSettleRate(Skill) * (bPeeking ? 1.0f : DangerTurn) * Dt) : 1.0f;   // share of the remaining gap closed this tick
 			const float YawGap = NormalizeAngle(DesiredYaw - Brain.AimYaw);
 			const float PitchGap = DesiredPitch - Brain.AimPitch;
 			Brain.AimYaw += (std::max)(-Step, (std::min)(Step, YawGap * Ease));

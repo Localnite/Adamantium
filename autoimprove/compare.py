@@ -13,7 +13,7 @@ RUNS = os.path.join(HERE, "runs")
 # lower is better for these; everything else is higher-is-better or neutral
 LOWER_BETTER = {"react_median", "react_p90", "noreact", "miss_episodes", "lowhp_events", "move_flags", "move_PACE", "move_JITTER", "move_THRASH", "struggles",
                 "deaths_pickaxe_pct", "deaths_storm_pct", "deaths_fall_pct", "first_gun_median", "notice_ahead_mean", "notice_behind_mean", "notice_above_mean",
-                "perf_bot_ms_avg", "perf_longest_gap_ms", "fight_noshot_pct", "chests_set_off_for", "storm_seconds_per_bot", "harvest_fail", "vehicle_abandoned", "deaths_within_60s_of_landing", "late_drop_failures", "gun_fight_closest_median", "farm_switched_pct", "fight_gunless_pct", "farm_never_got_there_pct"}
+                "perf_bot_ms_avg", "perf_longest_gap_ms", "fight_noshot_pct", "chests_set_off_for", "storm_seconds_per_bot", "harvest_fail", "vehicle_abandoned", "deaths_within_60s_of_landing", "late_drop_failures", "gun_fight_closest_median", "farm_switched_pct", "fight_gunless_pct", "farm_never_got_there_pct", "deaths_in_retreat", "deaths_unarmed_engage", "deaths_reentered_fight"}
 
 
 def group(prefix):

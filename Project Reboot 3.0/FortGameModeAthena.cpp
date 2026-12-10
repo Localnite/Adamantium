@@ -1342,68 +1342,67 @@ int AFortGameModeAthena::Athena_PickTeamHook(AFortGameModeAthena* GameMode, uint
 	return NextTeamIndex;
 }
 
-void AFortGameModeAthena::Athena_HandleStartingNewPlayerHook(AFortGameModeAthena* GameMode, AActor* NewPlayerActor)
+static bool gFloorLootPassDone = false;
+
+// The floor loot pass above sees only the floor-loot spots that exist when it runs (the first player joining, or the bots' first tick): on 7.30 that was 637 island spots,
+// while the town sublevels that stream in afterwards bring ~2461 more, which then stayed empty for the whole match. This fills the spots that have appeared since; each spot
+// is destroyed once it has spawned its loot (as in the first pass), so running it again only finds new ones. Called a few times early in the match (BotBrain RefreshShared).
+void AFortGameModeAthena::SpawnLateFloorLoot(AFortGameModeAthena* GameMode)
 {
-	if (NewPlayerActor == GetLocalPlayerController()) // we dont really need this but it also functions as a nullptr check usually
+	if (!gFloorLootPassDone || !GameMode)
 		return;
 
 	auto GameState = GameMode->GetGameStateAthena();
+	static auto BRIsland_FloorLoot = FindObject<UClass>(L"/Game/Athena/Environments/Blueprints/Tiered_Athena_FloorLoot_01.Tiered_Athena_FloorLoot_01_C");
 
-	static auto CurrentPlaylistDataOffset = GameState->GetOffset("CurrentPlaylistData", false);
-	auto CurrentPlaylist = CurrentPlaylistDataOffset == -1 && Fortnite_Version < 6 ? nullptr : GameState->GetCurrentPlaylist();
+	if (!BRIsland_FloorLoot || !GameState)
+		return;
 
-	LOG_INFO(LogPlayer, "HandleStartingNewPlayer!");
+	TArray<AActor*> Spots = UGameplayStatics::GetAllActorsOfClass(GetWorld(), BRIsland_FloorLoot);
+	const int Count = Spots.Num();
+	static auto BRIslandTierGroup = UKismetStringLibrary::Conv_StringToName(L"Loot_AthenaFloorLoot");
+	const uint8 SpawnFlag = EFortPickupSourceTypeFlag::GetContainerValue();
 
-	if (Globals::bAutoRestart)
+	for (int i = 0; i < Count; ++i)
 	{
-		static int LastNum123 = 15;
+		ABuildingContainer* CurrentActor = (ABuildingContainer*)Spots.at(i);
+		BOT_CRUMB("FloorLoot:late", i);
 
-		if (GetWorld()->GetNetDriver()->GetClientConnections().Num() >= NumRequiredPlayersToStart && LastNum123 != Globals::AmountOfListens)
+		if (!CurrentActor || CurrentActor->IsActorBeingDestroyed())
+			continue;
+
+		auto Location = CurrentActor->GetActorLocation() + CurrentActor->GetActorForwardVector() * CurrentActor->GetLootSpawnLocation_Athena().X + CurrentActor->GetActorRightVector() * CurrentActor->GetLootSpawnLocation_Athena().Y + CurrentActor->GetActorUpVector() * CurrentActor->GetLootSpawnLocation_Athena().Z;
+		std::vector<LootDrop> LootDrops = PickLootDrops(BRIslandTierGroup, GameState->GetWorldLevel(), -1, false);
+
+		for (auto& LootDrop : LootDrops)
 		{
-			LastNum123 = Globals::AmountOfListens;
-
-			float Duration = AutoBusStartSeconds;
-			float EarlyDuration = Duration;
-
-			float TimeSeconds = UGameplayStatics::GetTimeSeconds(GetWorld());
-
-			static auto WarmupCountdownEndTimeOffset = GameState->GetOffset("WarmupCountdownEndTime");
-			static auto WarmupCountdownStartTimeOffset = GameState->GetOffset("WarmupCountdownStartTime");
-			static auto WarmupCountdownDurationOffset = GameMode->GetOffset("WarmupCountdownDuration");
-			static auto WarmupEarlyCountdownDurationOffset = GameMode->GetOffset("WarmupEarlyCountdownDuration");
-
-			GameState->Get<float>(WarmupCountdownEndTimeOffset) = TimeSeconds + Duration;
-			GameMode->Get<float>(WarmupCountdownDurationOffset) = Duration;
-
-			GameState->Get<float>(WarmupCountdownStartTimeOffset) = TimeSeconds;
-			GameMode->Get<float>(WarmupEarlyCountdownDurationOffset) = EarlyDuration;
-
-			LOG_INFO(LogDev, "Auto starting bus in {}.", AutoBusStartSeconds);
+			PickupCreateData CreateData;
+			CreateData.bToss = true;
+			CreateData.ItemEntry = LootDrop.ItemEntry;
+			CreateData.SpawnLocation = Location;
+			CreateData.SourceType = SpawnFlag;
+			CreateData.bRandomRotation = true;
+			CreateData.bShouldFreeItemEntryWhenDeconstructed = true;
+			AFortPickup::SpawnPickup(CreateData);
 		}
+
+		CurrentActor->K2_DestroyActor();
 	}
 
-	static auto XPComponentOffset = NewPlayerActor->GetOffset("XPComponent", false);
+	Spots.Free();
 
-	if (XPComponentOffset != -1)
-	{
-		auto XPComponent = NewPlayerActor->Get(XPComponentOffset);
+	if (Count > 0)
+		LOG_INFO(LogDev, "Late floor loot: {} spots that streamed in after the first pass", Count);
+}
 
-		if (XPComponent)
-		{
-			static auto bRegisteredWithQuestManagerOffset = XPComponent->GetOffset("bRegisteredWithQuestManager");
-			if (bRegisteredWithQuestManagerOffset != -1)
-			{
-				XPComponent->Get<bool>(bRegisteredWithQuestManagerOffset) = true;
+// World setup that the game does once per match: battle bus skin, supply drop, vending machines, ammo box / llama spawn rates and the floor loot.
+// It used to run only inside Athena_HandleStartingNewPlayerHook, i.e. when the first real player joined: a bots-only match (the bot test runs of the
+// improvement loop) never spawned any floor loot, so the bots fought over chests alone. Bots call this too (BotBrain RefreshShared); the
+// AmountOfListens guard inside still makes it run once per listen whoever gets there first.
+void AFortGameModeAthena::SetupWorldOnce(AFortGameModeAthena* GameMode)
+{
+	auto GameState = GameMode->GetGameStateAthena();
 
-				static auto OnRep_bRegisteredWithQuestManagerFn = FindObject<UFunction>("/Script/FortniteGame.FortPlayerControllerAthenaXPComponent.OnRep_bRegisteredWithQuestManager");
-
-				if (OnRep_bRegisteredWithQuestManagerFn)
-					XPComponent->ProcessEvent(OnRep_bRegisteredWithQuestManagerFn);
-			}
-		}
-	}
-
-	// if (Engine_Version < 427)
 	{
 		static int LastNum69 = 19451;
 
@@ -1527,6 +1526,7 @@ void AFortGameModeAthena::Athena_HandleStartingNewPlayerHook(AFortGameModeAthena
 			TArray<AActor*> BRIsland_FloorLoot_Actors = UGameplayStatics::GetAllActorsOfClass(GetWorld(), BRIsland_FloorLoot);
 
 			LOG_INFO(LogDev, "Spawning floor loot ({} warmup, {} island)!", SpawnIsland_FloorLoot_Actors.Num(), BRIsland_FloorLoot_Actors.Num());
+			gFloorLootPassDone = true; // SpawnLateFloorLoot may fill the spots of sublevels that stream in later
 
 			auto SpawnIslandTierGroup = UKismetStringLibrary::Conv_StringToName(L"Loot_AthenaFloorLoot_Warmup");
 			auto BRIslandTierGroup = UKismetStringLibrary::Conv_StringToName(L"Loot_AthenaFloorLoot");
@@ -1631,6 +1631,71 @@ void AFortGameModeAthena::Athena_HandleStartingNewPlayerHook(AFortGameModeAthena
 #endif
 		}
 	}
+}
+
+void AFortGameModeAthena::Athena_HandleStartingNewPlayerHook(AFortGameModeAthena* GameMode, AActor* NewPlayerActor)
+{
+	if (NewPlayerActor == GetLocalPlayerController()) // we dont really need this but it also functions as a nullptr check usually
+		return;
+
+	auto GameState = GameMode->GetGameStateAthena();
+
+	static auto CurrentPlaylistDataOffset = GameState->GetOffset("CurrentPlaylistData", false);
+	auto CurrentPlaylist = CurrentPlaylistDataOffset == -1 && Fortnite_Version < 6 ? nullptr : GameState->GetCurrentPlaylist();
+
+	LOG_INFO(LogPlayer, "HandleStartingNewPlayer!");
+
+	if (Globals::bAutoRestart)
+	{
+		static int LastNum123 = 15;
+
+		if (GetWorld()->GetNetDriver()->GetClientConnections().Num() >= NumRequiredPlayersToStart && LastNum123 != Globals::AmountOfListens)
+		{
+			LastNum123 = Globals::AmountOfListens;
+
+			float Duration = AutoBusStartSeconds;
+			float EarlyDuration = Duration;
+
+			float TimeSeconds = UGameplayStatics::GetTimeSeconds(GetWorld());
+
+			static auto WarmupCountdownEndTimeOffset = GameState->GetOffset("WarmupCountdownEndTime");
+			static auto WarmupCountdownStartTimeOffset = GameState->GetOffset("WarmupCountdownStartTime");
+			static auto WarmupCountdownDurationOffset = GameMode->GetOffset("WarmupCountdownDuration");
+			static auto WarmupEarlyCountdownDurationOffset = GameMode->GetOffset("WarmupEarlyCountdownDuration");
+
+			GameState->Get<float>(WarmupCountdownEndTimeOffset) = TimeSeconds + Duration;
+			GameMode->Get<float>(WarmupCountdownDurationOffset) = Duration;
+
+			GameState->Get<float>(WarmupCountdownStartTimeOffset) = TimeSeconds;
+			GameMode->Get<float>(WarmupEarlyCountdownDurationOffset) = EarlyDuration;
+
+			LOG_INFO(LogDev, "Auto starting bus in {}.", AutoBusStartSeconds);
+		}
+	}
+
+	static auto XPComponentOffset = NewPlayerActor->GetOffset("XPComponent", false);
+
+	if (XPComponentOffset != -1)
+	{
+		auto XPComponent = NewPlayerActor->Get(XPComponentOffset);
+
+		if (XPComponent)
+		{
+			static auto bRegisteredWithQuestManagerOffset = XPComponent->GetOffset("bRegisteredWithQuestManager");
+			if (bRegisteredWithQuestManagerOffset != -1)
+			{
+				XPComponent->Get<bool>(bRegisteredWithQuestManagerOffset) = true;
+
+				static auto OnRep_bRegisteredWithQuestManagerFn = FindObject<UFunction>("/Script/FortniteGame.FortPlayerControllerAthenaXPComponent.OnRep_bRegisteredWithQuestManager");
+
+				if (OnRep_bRegisteredWithQuestManagerFn)
+					XPComponent->ProcessEvent(OnRep_bRegisteredWithQuestManagerFn);
+			}
+		}
+	}
+
+	// world setup (bus skin, vending machines, ammo boxes, floor loot): once per listen, see SetupWorldOnce
+	SetupWorldOnce(GameMode);
 
 	if (Engine_Version >= 423 && Fortnite_Version <= 12.61) // 423+ we need to spawn manually and vehicle sync doesn't work on >S13.
 	{

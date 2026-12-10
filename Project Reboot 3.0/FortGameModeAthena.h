@@ -288,5 +288,7 @@ public:
 	static bool Athena_ReadyToStartMatchHook(AFortGameModeAthena* GameMode);
 	static int Athena_PickTeamHook(AFortGameModeAthena* GameMode, uint8 preferredTeam, AActor* Controller);
 	static void Athena_HandleStartingNewPlayerHook(AFortGameModeAthena* GameMode, AActor* NewPlayerActor);
+	static void SetupWorldOnce(AFortGameModeAthena* GameMode); // floor loot, vending machines, bus skin: once per listen (also called by the bots)
+	static void SpawnLateFloorLoot(AFortGameModeAthena* GameMode); // floor-loot spots of sublevels that streamed in after the first pass
 	static void SetZoneToIndexHook(AFortGameModeAthena* GameModeAthena, int OverridePhaseMaybeIDFK);
 };
