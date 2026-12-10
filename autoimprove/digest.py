@@ -27,6 +27,8 @@ TARGETS = {
     "fight_median_s": ("range", 9, 20, "fight length (median), s; real players ~12"),
     "fight_builds_5plus_pct": ("min", 15, None, "fights that placed 5+ pieces %"),
     "fight_gunless_pct": ("max", None, 35, "fights that started without a gun %"),
+    "gun_hit_lt1000_pct": ("range", 22, 40, "gun hit rate under 1000u %"),
+    "gun_hit_lt2000_pct": ("range", 8, 20, "gun hit rate 1000-2000u %"),
     "gun_fight_closest_median": ("max", None, 450, "closest approach in a gun fight (median), u; real players ~230"),
     "fight_with_mats_pct": ("min", 60, None, "fights that started with 40+ materials %"),
     "react_p90": ("max", None, 2.0, "reaction p90, s"),
@@ -425,6 +427,17 @@ def main():
             emit(f"- died within 60 s of landing: {early} of {len(landed)} (median time since landing {median(landed):.0f} s)")
             metrics["deaths_within_60s_of_landing"] = early
 
+    # ---- hit rate by range (the overall rate is diluted by shots at 2000u+, which nobody hits) ----
+    gun_lines = [l for l in other["stats"] if l.startswith("BotStats shots gun:")]
+    if gun_lines:
+        gm = re.search(r"<500: (\d+)/(\d+) hit.*?<1000: (\d+)/(\d+) hit.*?<2000: (\d+)/(\d+) hit", gun_lines[-1])
+        if gm:
+            h5, n5, h10, n10, h20, n20 = (int(x) for x in gm.groups())
+            metrics["gun_hit_lt500_pct"] = round(100 * h5 / max(n5, 1), 1)
+            metrics["gun_hit_lt1000_pct"] = round(100 * (h5 + h10) / max(n5 + n10, 1), 1)
+            metrics["gun_hit_lt2000_pct"] = round(100 * h20 / max(n20, 1), 1)
+            emit(f"- gun hit rate by range: under 500u {metrics['gun_hit_lt500_pct']}% ({h5}/{n5}), under 1000u {metrics['gun_hit_lt1000_pct']}% ({h5 + h10}/{n5 + n10}), 1000-2000u {metrics['gun_hit_lt2000_pct']}% ({h20}/{n20})")
+
     # ---- storm, landing, noticing, vehicles (TM sum ...) ----
     def last_sum(sub):
         found = [kv for kv, raw in tm["sum"] if kv.get("_sub") == sub]
@@ -467,6 +480,9 @@ def main():
     fp = [raw for kv, raw in tm["sum"] if kv.get("_sub") == "farm_props"]
     if fp:
         emit("- farm goals by prop type (that reached the prop): " + fp[-1].split("TM sum farm_props", 1)[-1].strip())
+    fc = [raw for kv, raw in tm["sum"] if kv.get("_sub") == "farm_cuts"]
+    if fc:
+        emit("- what took a farm goal away (state/goal it became): " + fc[-1].split("TM sum farm_cuts", 1)[-1].strip())
     vehicle = last_sum("vehicle")
     if vehicle:
         emit(f"- vehicles: {vehicle.get('walks')} walks to one, {vehicle.get('boards')} boardings, {vehicle.get('abandoned')} walks given up, {vehicle.get('drive_seconds')} s driven over {vehicle.get('drive_distance')}")
