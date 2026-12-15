@@ -6,7 +6,7 @@ Below are the key points about this project:
 
 ## Features
 
-1. **Experimental Bot Support**: The project includes experimental rule-based AI bots. (only tested on S7 v7.00-.30, may not work well or at all on older seasons.)
+1. **Bot Support**: The project includes rule-based AI bots. (only tested on S7 v7.00-.30, may not work well or at all on older seasons.)
 2. **Experimental Save The World Support**: Experimental STW support is included, results may vary.
 
 
