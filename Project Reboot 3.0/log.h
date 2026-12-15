@@ -12,6 +12,11 @@
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <filesystem>
+#include <Windows.h>
+#include <cwctype>
+#include <cstdlib>
+#include <string>
+#include "RebootConfig.h"
 
 #define ENABLE_SPD_LOG
 
@@ -38,6 +43,27 @@ inline void MakeLogger(const std::string& LoggerName)
     logger->flush_on(spdlog::level::level_enum::warn); // flushing every info line (file and console) cost about 2 ms each under Wine; a timer flushes the rest
 }
 
+// -PORT=<n>: the UDP port players connect to (default 7777; on these engine versions the beacon takes the one below it). Lets a second server run next to one
+// on 7777, e.g. a bots-only test while the backend runs real matches (the backend only sends players to whoever holds its game port). With a port other
+// than 7777 the log is reboot_<port>.log, so two servers of the same build do not write into one file. Read from the command line once.
+inline int RebootGamePort()
+{
+    static int Port = []
+    {
+        if (const wchar_t* Text = RebootConfig::CommandArg(L"-port="))
+        {
+            const int Value = _wtoi(Text);
+
+            if (Value > 1 && Value < 65536)
+                return Value;
+        }
+
+        return 7777;
+    }();
+
+    return Port;
+}
+
 inline void InitLogger()
 {
     // FreeConsole();
@@ -60,7 +86,7 @@ inline void InitLogger()
     
 #ifdef ENABLE_SPD_LOG
 
-    std::string logName = "reboot.log"; // GenerateLogFileName();
+    std::string logName = RebootGamePort() == 7777 ? "reboot.log" : "reboot_" + std::to_string(RebootGamePort()) + ".log"; // GenerateLogFileName();
 
     auto& ConsoleSink = sinks.emplace_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
     ConsoleSink->set_pattern("[%D-%T] %n: %^%v%$");

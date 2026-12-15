@@ -22,7 +22,7 @@ void UWorld::Listen()
 
 	constexpr bool bUseBeacons = true;
 
-	int Port = 7777 - Globals::AmountOfListens + 1;
+	int Port = RebootGamePort() - Globals::AmountOfListens + 1; // 7777 unless -PORT= says otherwise (log.h)
 
 	if (bUseBeacons)
 	{

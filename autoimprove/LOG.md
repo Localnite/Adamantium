@@ -260,3 +260,141 @@ iter30: shot spread x0.9 under 800u (hit rate under 1000u ~20% since iter26, tar
 ## iter30 (two matches, 1127 s and 1178 s, no crash) -- shot spread x0.9 under 800u
 Against iter29: hit rate under 1000u 20.9 -> 24.2% (inside its 22-40% target again), fight length 10.05 -> 10.55 s, move flags 651 -> 626, deaths while retreating 33.5 -> 30.5, storm deaths 21.7 -> 16.5% (outside noise, better);
 under 500u 48.9 -> 42.2% (the shot mix moved), survival at 125 / 245 s 64 / 49.5 -> 58.5 / 47 (outside noise, worse, but still far above iter26's 50 / 38). Kept.
+
+## User feedback 2026-12-10 (after playing the iter30 build): "they're getting better at jumping you", but (1) they get stuck and do not jump or break a prop in their way, (2) movement still a little jittery; wants a preview environment before deploying
+Checked in the user's match log (runs/user1210): fight movement (strafing, stepping out of the line of fire) steered with SteerDir directly and never looked at obstacles; only MoveToward (walking to a point) hops and breaks. And IsBreakableBlocker refused anything with
+more than 450 health: every 600-health wall, shop window, big tree and the dump truck read "breakable=false" (53 BrickSimple walls, 41 ruins, 39 factory walls, 29 shop windows in that match).
+Changes (built, NOT yet measured and NOT installed: the user's client was open, and the user wants to preview first):
+- CombatObstacle after the fight steering: something low or hoppable ahead -> jump it (with the hop impulse); a wall -> strafe the other way at once.
+- IsBreakableBlocker: current health up to 650 (was 450) counts as breakable for map pieces.
+- Walking (not fighting, not unsticking): the applied run direction turns at most 360 deg/s towards the asked one (about-turns over 150 deg still instant); the decisions used to set it outright six times a second.
+- Watch mode (-reboot.Bots.Watch=true, gBotWatch): bots do not see, hunt or hear human players.
+Tools: autoimprove/watch.sh (hand-started Prod-mode match with the candidate DLL from Build/, watch mode, the backend's Proton build; the backend routes Play to it) and autoimprove/deploy.sh (install). run_match.sh now uses the backend's Proton build too.
+- Live map viewer (user, 2026-12-10: "make watch.sh actually visualize the bots so my client doesn't need to connect"): the DLL streams every pawn 8x a second with -reboot.Bots.Stream=true (WatchNote / WatchFrame / WatchEvent in BotBrain.h:
+  shots in FireShot, pieces in StepBuildQueue, deaths in RecordPawnReport); autoimprove/viewer (serve.py + index.html) draws it on the 7.30 minimap; watch.sh runs a bots-only match with the candidate DLL plus the viewer.
+  Tested live once (12:51, 99 bots, ~1000 frames: bots on the spawn island, skydiving, landing at the right towns, breaking/farming rings, the first circle) and stopped cleanly; the recording is runs/watch-20261210-125537.
+- Dropped the same day (user: "it works but too laggy for me to review"): the web viewer (2D map and 3D island) and the DLL stream behind it (-reboot.Bots.Stream, reboot_watch.jsonl, the height-map trace) are removed. watch.sh is the
+  play-it-yourself preview again (Prod-mode match with the candidate DLL, bots ignore you). The minimap fit (u = 0.003980*Y + 612.3, v = 640.0 - 0.003980*X on 1024 px) and the extraction path (Athena/HUD/MiniMap/MiniMapAthena[_snow] via
+  AssetServer GET + modresearch/tools/tex_extract.py) are noted here in case a viewer is wanted again.
+- Harvestable check (user, 2026-12-10: "make it so bots actually check if a prop is harvestable rather than just pickaxing it blindly"): new helpers PickaxeCanDamage (not bIsInvulnerable, bCanBeDamaged) and GivesMaterials (also bAllowResourceDrop and a resource
+  type) read the game's own flags (BotBoolField: offset + bitfield mask looked up once). The farming list keeps only props that give materials (the world scan logs how many wooden props it left out); IsBreakableBlocker, BeginBreak (box exit,
+  roof rim, roof over a chest, skybase support) and the "wall between it and its enemy" break refuse pieces the pickaxe cannot damage (the bot goes round instead; BeginBreak logs "leaves X alone"). MaxResourcesToSpawn is NOT used as a gate (not verified
+  that 0 means "gives nothing"). Built, not yet run in a match.
+
+## User feedback 2026-12-10 (after playing): build fights scarier ("def got better on the fear factor") but build MORE; bots ignored the user's missed shots out of the circle; storm deaths from boxing in
+The user pasted a 2018 (S3-S7) player-behaviour reference (archetypes, range bands, ramp-rush/1x1/box-heal habits, piece cadence). Changes (build38, all unmeasured):
+- Materials: bots build in stone, then metal, when wood is under 10 (PieceClassFor; classes PBWA_S1_/PBWA_M1_ found or loaded once and logged "BotBuild: piece class ..."); every build gate uses Obs.BuildMats = wood+stone+metal
+  (farming still targets wood). Edits keep the piece's material (EditShapeOf); no stone window exists in 7.30, so the window play skips stone walls.
+- More building: ramp rush out to 3500u (was 2200), every 4-8 s (6-12), from 30 mats (40), PushOdds x1.0 (x0.8); crank from 30 mats; build-fight rhythm out to 1800u (1100), from 20 mats (30),
+  a piece every 0.6-1.3 s (0.8-1.8), odds 0.55+ (0.45+), 40 pieces a fight (30); wall+ramp under fire from 30; random fight wall gate 0.12 (0.05); box-to-heal under 70 hp+shield from 60 mats (55 / 80).
+- Near misses: a real player's shot is a line (NoteHumanShot from the ammo drop / LastFiredTime, view yaw+pitch); a bot it passes within 220u + 3% of range of is "shot at" (ShotAtAt):
+  NoteAttacker-style threat (looked at first), provoked (bProvoked, re-think of an ignore "shot at it"), the hit reaction turns it to the shot's origin, under-fire building, KeepFight.
+  Log: "BotAware ... was shot at by a real player". Only humans' shots (bot-vs-bot misses are not modelled).
+- Storm vs fight: Engage dropped any fight 1500u+ outside the circle with the enemy past 800u. Now a bot trading shots (hurt or shot at in the last 4 s, enemy visible inside 4500u) keeps fighting while
+  health+shield > 15 s of the current storm tick + 30.
+- Box exit: WalledInByOwn (4 grid traces at knee height, all blocked within 420u, at least one by its own piece) at/in the storm sets BoxedAt even without a deliberate box. The exit is now
+  TryExitDoor (edit its own foot-level wall towards the circle/enemy into a door, OpenDoor, walk 450u through; "BotExit ... edits a door") -> in the storm TryExitStairs (open sky above: a ramp
+  in its own tile towards the circle; "BotExit ... builds stairs") -> pickaxe break as before. Edited doors do not count as closed box sides.
+- iter31 (DLL build38, port 7777, the user's client open): mixed; the first world scan saw a part-loaded map (6800-8000 building actors, ~2300 props vs ~10000) and the list was not refreshed for 240 s.
+  Fix: rescan in 30 s while fewer than 15000 props are known. Measured gains: move flags/JITTER/PACE down, fall deaths 4.7 -> 2.1%, storm stuck escalations 42 -> 30, door exits 2-6 a match.
+  Losses: survival at 125/245/485 s, deaths within 60 s of landing 36 -> 47, pickaxe deaths 23 -> 36%, wood farmed halved, fight-start mats 55 -> 24.
+- -PORT=<n> added to the DLL (log.h RebootGamePort; World::Listen; log reboot_<port>.log); run_match.sh PORT (default 7787).
+- iter32 crashed twice (234 s, 835 s): NOT the bot code. The test server signs in as host@projectreboot.dev like the backend's real servers; a real server started meanwhile, the backend dropped
+  the test server's session ("Login Expired or Logged In Elsewhere", ForceLogout -> return to main menu), the frontend maps streamed in mid-match and AFortTeamMemberPedestal crashed in BeginPlay
+  (game log FortniteGame_2.log 23:13:15-24). run_match.sh now takes HOST_EMAIL/HOST_PASSWORD; only with an own account does it ignore real servers. (The LoadObject in MaterialPieceClass was
+  removed too, on a wrong first guess; FindObject found all 16 classes anyway.)
+- iter33 (build42 = everything on, port 7787, nothing else running): early-game losses confirmed (deaths <60 s of landing 36 -> 55, pickaxe deaths 23 -> 40%, wood farmed halved, left at 725 s 15.5 -> 7);
+  gains confirmed (move flags 626 -> 478, storm deaths 16.5 -> 11.3%, hit rates up, react 0.89 -> 0.74 s, 19 door exits). Added -BOT_OFF=<bits> (BotOffMask) and run_match EXTRA_ARGS for A/B in one build.
+- iter34off7 (stuck/jitter round off: smoother, CombatObstacle, breakable 650): pickaxe deaths back to 26%, <60 s deaths 43, survival at 125/245 s back to iter30; storm deaths 18.6% and move flags 572
+  (its gains gone). Wood farmed still low (4668) -> that part is elsewhere (build tuning / harvestable check). Next: iter35off2 (CombatObstacle alone off).
+- iter35off2 (CombatObstacle alone off, everything else on): survival back to iter30 at every checkpoint (55.5/47/33.5/14.5 left at 125/245/485/725 s), <60 s deaths 41.5, wood farmed 5615 (iter30 7072,
+  iter33 3769), fight-start mats 46.5, chests 27.5, jitter 139 (iter30 173), react 0.82 s, hits at 10-20 m 13.4% (6.2), fights with 5+ pieces 19.6% (19.5), 18 door exits, stone/metal used.
+  Storm deaths 19.5% (iter30 16.5, inside noise): the iter33 "gain" (11%) was mostly fewer bots alive late. VERDICT: CombatObstacle retired (returns at once); build43 == iter35off2.
+  Still open: wood farmed and fight-start mats a little under iter30 (outside noise): candidates the build-more tuning (BOT_OFF=8) or the harvestable check (16).
+- iter36off24 (BOT_OFF=24: build-more tuning and harvestable check off): no better, and one of its matches started on a part-loaded map (562 props at the first scan).
+  Table of first-scan props against outcomes: the map-load timing moved results more than any code change (562 props -> 67 early deaths; ~10k -> 32-46). run_match.sh BUS_DELAY 15 -> 60
+  (the map is fully loaded ~40 s after the bots appear), so iter33-36 verdicts are confounded; fresh baseline below.
+- iter37 FAIR comparison, both with BUS_DELAY 60 on the same day: iter37base = iter30 DLL (e31f4d8cfdd3, port 7777, it predates -PORT), iter37cand = build43 (5f4c57bf3ad1, port 7787).
+  A first iter37canda died silently at 475 s (no crash report, no error; the desktop logged window/screen-capture errors at the same second): kept in runs/x-iter37canda-died, rerun.
+  Better outside noise: fall deaths 2.05 -> 0.5%, fights with 5+ pieces 9.5 -> 16.2%, aim close/far, react median 1.0 -> 0.95 s, left at 965 s 4.5 -> 7.5, harvest_fail 2 -> 0.
+  Better inside noise: storm deaths 19.1 -> 15.0%, storm s/bot 8.2 -> 5.4, wood farmed 4546 -> 5038, fights with any build 34 -> 50%, targets met 14.5 -> 16.5. Door exits 12-14 a match, stone pieces used.
+  Worse outside noise: JITTER 139 -> 155, THRASH 141 -> 176, noreact 12.5 -> 19.5, react p90 2.4 -> 2.7 s, fight-start mats 63.5 -> 24 (they spend what they have: expected from build-more).
+  Survival at 125-485 s equal within noise. VERDICT: keep build43 (the iter33-35 early-game "losses" were mostly the map-load timing).
+  Also found: late_drop_failures 0 -> 40. Bots still on the bus when it ends share a landing target and TeleportTo refuses an occupied spot; after 5 refusals 7 bots stayed on the spawn island.
+  (More bots left on the bus, 15/32 vs ~10, is bus-route luck: same jump code.) Fix (build44, untested): PlaceBotInSky spreads the spot and falls back to K2_SetActorLocation, as the bus jump did.
+  Next: movement thrash/jitter and noreact.
+
+## User feedback 2026-12-11 (watched a bot): "movement is definitely weird... reduce their sudden turns and unsmooth movement, and they do kinda crap out on obstacles sometimes"
+- Turning: outside aimed fire the facing stepped at a flat 600 deg/s (0 -> 600 in one tick, dead stop), snapped outright in the air (bots hop ~4x a minute), and the run direction turned at a flat
+  360 deg/s. Now SmoothTurn (critically damped, SmoothDamp-style, no overshoot): walking facing 0.16 s / max 380 deg/s (30 deg in ~0.35 s peaking at 137 deg/s; 90 in ~0.4 s; about-turn ~0.6 s),
+  fight turns with nothing in the sights 0.11 s / 480, run direction 0.13 s / 420 (about-turns 150+ still at once: the velocity ramp makes that a stop and run back). Aimed turns unchanged.
+  -BOT_OFF=1 now switches all of that back. New telemetry: TM sum walkturn (turn rate between 0.25 s samples, outside fights, moving) -> walk_turn_p90/p99/sharp_per_min (over 300 deg/s).
+- Chests on another floor: arrival is measured flat, so a bot on a roof over a chest "arrived", failed to open through the roof, re-picked it and stood there (iter37: ~104 such failures a match,
+  bots frozen 6 s+ with STILL STUCK). Now SearchChest: chest underneath behind a breakable roof/floor -> BeginBreak it ("BotChest ... breaks through", at most 2 tries per chest); otherwise the
+  bot crosses that chest off (VisitedChests) as well as the global strike.
+- Late drop: PlaceBotInSky (bots.h) shared with the bus jump (spread spots + no-collision fallback): 0 late-drop failures in iter38 (iter37cand 40).
+- iter38 (build e5384a352fa6) vs iter38off1 (same build, -BOT_OFF=1), 2 matches each: sharp walking turns 14.6 -> 6.7 a minute, walk turn p99 524 -> 421 (p90 180 -> 196: turns are spread out),
+  deaths within 60 s of landing 45 -> 39.5, left at 125/245 s 52.5/40 -> 58/42.5, storm deaths 16 -> 11.8%, storm s/bot 9.0 -> 6.1, fall deaths 4.7 -> 1.6% (all outside 2-match noise);
+  worse: JITTER 140 -> 162, chests opened 34 -> 25.5, gun hits <1000u 25.6 -> 21.3%, miss episodes 19 -> 29. Chest "cannot open through something" ~104 -> ~25 a match (both).
+  STILL STUCK 90-135 a match (iter37cand 130-138): of 228 in iter38, 26 frozen, 54 small moves, 148 moved 150-450u (circling; struggles mostly on the storm goal, kind 2: 404).
+- Found in a frozen case: the "stuck" pickaxe break started in the same second as a 960u-clear escape plan and won (bot 60 pickaxed a wall trim for 6 s). Fix (build after e5384a, untested):
+  no stuck-break while a measured escape plan is being followed. Next: the circling-on-the-storm-goal struggles.
+
+## User bug report 2026-12-11 (after playing build 581479): random pickaxing, railings/boxes, circling, fight ignored, rifts, floor loot, traps
+Their match log (reboot.log 10:30-10:51) explained most of it:
+- "ignored me suddenly": bot 73 was in Engage, enemy behind walls (visible=0, facing it 3 deg off, 303u); ShouldBreakOut fired at 1.5 s and MaybeBreakOut SetState(Ground) + BeginBreak: the fight was dropped
+  to pickaxe its own wall. Fix: in a live fight (enemy seen < 10 s or shot at/hurt < 8 s) outside the storm no break-out for 12 s. Sight already sees 150 deg either side at full strength (0.55 behind): not touched.
+- random pickaxing: my floor-over-chest break (iter38) smashed anything between a bot and a chest 500-1200u below (car crusher, conveyor, awning); now only a roof/floor under its feet with the chest < 520u down.
+  Stuck-breaks also hit Tiered_Chest actors: chests/ammo boxes/llamas are no longer breakable blockers.
+- circling/railings/box: StartStuckLook/StepStuckLook: 2 failed escape plans within 900u/45 s (or "no way out on foot") -> stop, sweep left/right and look up 0.9-1.6 s, then roll pickaxe (25-35%) /
+  stairs (35%, only with 30+ mats) / harvest-then-stairs (40-65%). iter39: ~10 looks a match, all three choices seen.
+- rifts: Decide treats a 700u+ climb since the last decision off the ground as thrown into the sky -> Skydive state (ground trace, glider, landing target). Launch pads: climb noted (1800 u/s), skydive when it starts
+  to come down; not when the ground is < 2200u below (a bouncer hop). Untested: bots-only matches have no rifts.
+- sweaty spec: protected (walled) retake climbs for skill > 55 / aggression > 0.6; shotgun follow-up: a hit leaving the enemy < 100 hp+shield swaps to the best non-shotgun non-sniper gun for 1.6 s (BotFollowUp).
+- floor loot: ammo, materials and traps are pickup goals (reach 700 / 900-1600 / 1400u; materials weighted by how few it has; ammo is cosmetic: bots refill magazines themselves); 0.25 s stop instead of 1.5 s;
+  small loot only breaks off another goal within 350u (first version: THRASH 120 -> 196 on the farm goal). iter40 (before the 350u rule): wood farmed 3782 -> 5560, fight-start mats 16.5 -> 44, fights 171 -> 243.
+- traps: the game's FortDecoTool.ServerSpawnDeco cannot be used (its server code needs the tool owner's player controller, a bot's pawn has none: all refused). PlaceTrap spawns the trap actor like PlaceBuilding
+  (GetBlueprintClass of the item, or the WallTrap/FloorTrap sub-item of the context trap; TrapData + AttachedTo set; team; item removed). Roles: damage (spikes, inside its own wall facing the enemy / floor when cornered),
+  campfire (hurt, nobody around, stays 5 s), turret (floor, enemy near and falling back/engaged), launch pad (storm far from circle; escape when < 55 hp+shield with an enemy < 1400u), bouncer (enemy 300u+ above; escape).
+  iter42: 8 traps placed in 2 matches (6 wall spikes, 1 turret, 2 campfires); no pad or bouncer in the loot; trap damage not verified in any log.
+- iter41b died silently at 13:08:33 (no crash report), like iter37canda at 23:01; iter41a is the only valid iter41 match. Possibly the user closing Wine/Fortnite (shared prefix): unconfirmed.
+
+## User bug report 2026-12-11 (after playing build 5397bb): focus, awareness (a bot "hid in stairs I built that I could easily spot it in"), hearing (missed shots), sight and other senses; window-then-shotgun trick only at close range
+Context from the user: damaged player pieces have see-through parts and are often peekable even at full strength. Haiku analyst on their match (reboot.log 14:13-14:33): main verified finding = 13 storm deaths, each after "BotUnstick ... boxed in for 40s in the storm".
+- hide: while HideUntil the bot only came out for an enemy within 900u. Now: enemy in view 0.7 s / aiming at it 0.3 s / hit within 1.2 s -> fights on and no hiding for 8 s ("BotHide #N is seen in its hiding place"). BotCover spots tested with CoverHolds
+  (eye AND shoulder camera, head and body); player-built stairs and pieces under 70% health are not cover. At a cover spot with the enemy in view it stops waiting there.
+- focus: the target it already aims at has cost x0.4 (was 0.6).
+- sight: SightWeight - a ray through a player-built piece counts 0.45 (stairs) / 0.2 (others) + up to 0.45 with damage; when the shoulder camera cannot see the target, the eyes and a view from 110u above it count too (3000u).
+  REAL PLAYERS ONLY (bot targets: the old yes/no rays). iter43 applied it to bots and the aim target too: 224 -> 1070 fights a match, median 0 s, 91% without a shot; iter44b (humans + aim target) still flipped
+  Engage<->Ground every tick for seconds (bot 7 behind a PBWA wall at 800u); iter45 (humans only): 232 / 226 fights, median 10 s, back to normal.
+- hearing: a human's shot that passes within 380u + 5% of range (was 220u + 3%) is "shot at"; one within 900u + 10% makes it alert 8 s and look that way (AttnYaw/AttnUntil, applied in Apply as the facing outside fights);
+  a human's gunfire within 3200u: alert 8 s (bAlert widens and speeds noticing), stops 0.6 s, looks that way, goes to look with p >= 0.75; sounds closer than 150u count (was 400u). Sounds carry bHuman (AddSoundNow);
+  only humans' gunfire triggers it (bots' own shooting did not need to set the map on edge).
+- window then shotgun edit: only within 800u (was 1300u with a shotgun in hand, 2500u otherwise).
+- storm unstick: put down after ~22 s (Pace 0.22) when the circle is under 25000u radius, 40 s otherwise.
+- not acted on from the analyst: navmesh vs grid ratio (74% grid), bot-side fall damage on top of the engine's 0, a 3.3 s bus-drop frame gap, #-1 bot ids on some chest lines (cosmetic), per-reason counts of exactly 12 (log caps).
+- Untested (bots-only matches have no human): the see-through weights, the hide-in-stairs fix, hearing a human's shots.
+
+## 2026-12-13 user report: bots do not climb their own stairs; lag spike when bots are created (even one)
+- Stairs, three causes (iter46/47): (1) the ramp turn fix is measured once per session from the first ramp; a ray hitting something else gave 0/180/-90
+  instead of 90 and every wooden ramp of that session was rotated (iter45b: 1 of 60 runs climbed). Rays now count only the piece itself, unsure -> 90 and
+  measure again. (2) HasBuildSupport never looked into the neighbouring tile, so the second ramp was "floating"; ground inside the storey (slope) also
+  counts now. (3) no lateral steering: bots walked past beside the ramp; now they steer to the centre line, go back once, else "missed the ramp".
+  Ramp end lines now carry "last refusal: ...". iter47: 27 of 55 runs gained height (iter45b 1 of 60); 10 ended "missed the ramp", still open.
+- Lag: per-bot spawn work was all in one frame (~5 s for 99); now Bots.SpawnBudgetMs=12 (one+ bot a frame, 99 take ~25 s; prod countdown waits).
+  Nav cache read moved to a thread (only 116 ms when the file is in the OS cache), periodic 250 MB save on the game thread now only after 50k new nodes.
+  Still there: navmesh setup 2.9 s + an engine stall of ~2.4 s after it (Bots.NavMesh=false avoids it, default unchanged), a ~5 s stall right at match
+  start (not in bot code per "BotHitch"), ~125 ms engine hiccups (present before). "BotHitch" lines log any such stall.
+- Unverified: whether spreading the spawns brings back "one name for every bot" on connected clients (old comment); SpawnBudgetMs=0 restores all at once.
+  Neither test ran to the end of a match; the NavMesh ini key was added after the last one.
+- 2026-12-13: user confirmed on a client that spread spawns give every bot the same name (server-side names were distinct). SpawnBudgetMs now defaults to 0.
+- 2026-12-13: from the video references (autoimprove/video/): bots keep a box closed (replace shot walls/roof), roof boxes more often, and some take cover after a kill; -BOT_OFF=32 switches all three off. Built and installed, not tested in a match (the user tests).
+- 2026-12-13: finish chopping (sounds and far loot no longer break it off, half-chopped props are resumed, wood target 500), ramp push common with the shotgun out (-BOT_OFF=64 restores), materials always drop from eliminated bots and the log shows how many. Built and installed, not tested in a match.
+- 2026-12-13: landing by named place (BotRules::Places, from the game's map image) with Tilted 18-28 of 99, popular towns ~7 each, rest ~2; the old 8-per-sublevel cap is gone and the town anchors are corrected (they pointed at the wrong towns). Built and installed, not tested in a match.
+- 2026-12-13: bots finish the building they are in and mostly leave a taken one to whoever is there (about one in four joins), spread their landings over buildings, see and shoot a shoulder that shows past cover, and look at up to 8 enemies (-BOT_OFF=128 restores). Built and installed, not tested in a match.
+- 2026-12-13: lobby pace curve 560 -> 290 s (from the videos; the old one stopped bots hunting from mid-match), armed bots hunt when well behind it, and a glance or height no longer gives all-round sight; weaker view behind (10 m behind noticed in 1.7 s, was 0.8). -BOT_OFF=256 restores. Built and installed, not tested in a match.
+- 2026-12-13: rocket launchers against builds and tower bases (game's projectile, our blast damage; -BOT_OFF=512), airborne targets led and shot at, no ramping up at gliders, right-side peeks that vary (-BOT_OFF=1024), fighting range and pushing from the whole loadout (-BOT_OFF=2048). Built and installed, not tested in a match; the rocket spawn is new engine calls.
+- 2026-12-13: movement (video/MOVEMENT.md 1-4): crouch only at the chest/pickup/prop, short stops at pickups (none for ammo/materials), travel hops, pickaxe out on quiet runs; -BOT_OFF=4096 restores. Built and installed, not tested in a match.
+- 2026-12-13 (from the user's 18:28 match): jump when held up and over low obstacles with a direct push, leave a box through a wall (not the roof), no boxing or repairs when it is time to move (-BOT_OFF=8192). Built and installed, not tested. Open: BotUnstick can put a bot where it falls out of the world.
+- 2026-12-13: unarmed bots reach for guns within 25 m, do not chop in the first 90 s and leave other unarmed players alone; a route may end beside its goal (all 4 ground-level 'cannot be walked to' cases in the saved map were stray goal nodes; -BOT_OFF=16384). Upstairs chests still cut off: stairs not connected in the nav map. Built and installed, not tested in a match.
+- 2026-12-13: focus (no flicker in pickaxe duels or storm fights, stays on its target, no glances away from a player), steadier item walking, storm: cut through built walls and teleport only onto solid ground, unarmed bots search farther for chests (-BOT_OFF=32768). Built and installed, not tested.

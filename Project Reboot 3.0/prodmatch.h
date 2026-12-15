@@ -475,6 +475,10 @@ namespace ProdMatch
 			if (Now - gRt.FilledAt < Opts.BusPause)
 				break;
 
+			// the bots arrive over a few seconds (a few a frame): the countdown waits for the last one
+			if (!gPendingBotSpawns.empty() && Now - gRt.FilledAt < Opts.BusPause + 30.0)
+				break;
+
 			// the countdown fields only mean something in the warm-up phase
 			if (Phase != EAthenaGamePhase::Warmup && Now - gRt.FilledAt < Opts.BusPause + 30.0)
 				break;

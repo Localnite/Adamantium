@@ -29,6 +29,8 @@
 #include <cmath>
 #include <cstdio>
 #include <array>
+#include <atomic>
+#include <thread>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -44,6 +46,7 @@
 #include "FortSafeZoneIndicator.h"
 #include "FortKismetLibrary.h"
 #include "BuildingContainer.h"
+#include "FortDecoItemDefinition.h"
 #include "AbilitySystemComponent.h"
 #include "FortPlayerStateAthena.h"
 #include "GameplayAbilitySpec.h"
@@ -106,6 +109,7 @@ inline bool gSprintAbility = true;     // activate the sprint ability
 inline bool gMoveStyle = true;        // write the pawn's replicated movement style (sprint animation)
 inline bool gHopOver = true;          // measure and jump over low obstacles
 inline int gStruggles = 0, gStruggleExits = 0, gStruggleNone = 0, gStruggleFreed = 0, gStruggleNotFreed = 0; // struggle reports (see StruggleCheck)
+inline int gTrapsPlaced = 0;   // traps the bots put down (PlaceTrap)
 inline bool gEngineAINoise = true;     // also report bot sounds/damage to the engine's AI senses (disable with -BOT_NOAINPUT)
 inline bool gFootsteps = true;         // bots hear footsteps
 inline bool gUnstick = true;          // the long-stuck ladder
@@ -120,6 +124,23 @@ inline float gSkillMin = 8.0f;   // bots get a skill between these, or all the s
 inline float gSkillMax = 92.0f;
 inline float gSkillFixed = -1.0f;
 inline bool bBotsFightBots = true;    // true: everybody on another team is a target (in solo that is everyone); false: bots only attack real players
+// -BOT_OFF=<bits>: switch recent changes off for an A/B test of one build (iter31-33 lost early-game survival and nobody knew which change did it):
+// 1 all turn smoothing (the eased run direction and the eased SmoothTurn facing, back to iter37's fixed-rate steps), 2 (unused: CombatObstacle is retired), 4 breakable threshold back to 450, 8 the "build more" tuning and box-heal threshold back to
+// iter30's values, 16 the harvestable check (PickaxeCanDamage/GivesMaterials always yes), 32 box upkeep, the more frequent box roof and cover after a kill (autoimprove/video/REFERENCE.md), 64 finishing what it chops, the higher wood target and the common ramp-and-shotgun push, 128 clearing a building before the next and seeing somebody by a shoulder, 256 the faster lobby pace and the weaker view behind, 512 rocket launchers, 1024 leading targets in the air and peeking from the right, 2048 fighting to the loadout, 32768 holding its attention (a fight, a target, an item it is walking to), cutting through walls and safer emergency teleports in the storm, a wider chest search when unarmed; 16384 getting armed first (reach for unseen guns, no chopping or unarmed brawls) and a route may end beside its goal, 8192 jumping when held up, getting out of boxes through a wall and not boxing when it is time to leave, 4096 the travel habits (crouch only at the spot, short pickup stops, hops, pickaxe out: autoimprove/video/MOVEMENT.md). 0 (the default): all on.
+inline int BotOffMask()
+{
+	static int Mask = []
+	{
+		const wchar_t* Text = RebootConfig::CommandArg(L"-bot_off=");
+		return Text ? _wtoi(Text) : 0;
+	}();
+
+	return Mask;
+}
+
+inline bool BotOff(int Bit) { return (BotOffMask() & Bit) != 0; }
+
+inline bool gBotWatch = false;       // watch mode (-reboot.Bots.Watch=true, autoimprove/watch.sh): bots do not see, hunt or hear human players, so a person can walk among them and watch
 inline bool gBotDiag = false;        // bot-test-only diagnostics, set from Bots::TestOptions() each tick; off in normal matches
 
 // ===========================================================================
@@ -155,7 +176,7 @@ inline const char* BotBrainStateName(EBotBrainState State)
 	return "?";
 }
 
-enum class EBotItemKind : uint8_t { Other, Pickaxe, Gun, Heal };
+enum class EBotItemKind : uint8_t { Other, Pickaxe, Gun, Heal, Ammo, Material, Trap, Launcher };
 
 enum class EBotTarget : uint8_t { None, Wander, Storm, Chest, Pickup, Poi, Investigate, Harvest, Hunt, Perch, Skybase };
 
@@ -176,12 +197,22 @@ struct BotAction
 	bool bWarp = false;          // last resort for a bot trapped for minutes: put it down on the ground nearby
 	FVector WarpPos{};
 	bool bAttackMelee = false;
+	bool bFireRocket = false; // fire the held rocket launcher at RocketAim
+	FVector RocketAim{};
 	bool bAttackRanged = false;
 	bool bSearchChest = false;
 	bool bPickup = false;
 	bool bEquip = false;
 	UObject* EquipDef = nullptr;
 	FGuid EquipGuid{};
+	bool bPlaceTrap = false;   // place a trap (MaybeTrap decides, PlaceTrap does it the way a player's trap tool does)
+	UObject* TrapDef = nullptr;
+	FGuid TrapGuid{};
+	FVector TrapAt{};
+	float TrapYaw = 0.0f;
+	void* TrapOn = nullptr;    // the building piece it goes on
+	uint8_t TrapAttach = 0;    // EBuildingAttachmentType: 0 floor, 1 wall
+	int TrapRole = 0;
 	bool bHarvest = false;   // swing the pickaxe at Brain.HarvestActor
 	bool bBuildWall = false; // put a wall between the bot and BuildToward
 	bool bBoxUp = false;     // four walls round the bot
@@ -219,6 +250,7 @@ struct BotBrainState
 	EBotTarget TargetKind = EBotTarget::None;
 	ABuildingContainer* TargetChest = nullptr;
 	AFortPickup* TargetPickup = nullptr;
+	EBotItemKind TargetPickupKind = EBotItemKind::Other;
 	float TargetPickedAt = 0.0f;
 	float TargetStartDist = 0.0f;   // chest goals: how far away it was when picked (height counted four times)
 	float PauseUntil = 0.0f;   // standing still (e.g. while loot drops)
@@ -244,6 +276,8 @@ struct BotBrainState
 	float LastBlockedEventTime = 0.0f;
 	float SidestepUntil = 0.0f;
 	FVector SidestepDir{};
+	FVector AvoidDir{}; // world-space deflection direction so waypoint changes never rotate back into walls
+	bool bHaveAvoidDir = false;
 	float NextJumpAllowed = 0.0f;
 	float NextBlockLog = 0.0f;
 	int WallLogs = 0;
@@ -257,6 +291,8 @@ struct BotBrainState
 	float LoopNextPoint = 500.0f;  // distance at which to remember the next loop point
 	std::vector<BotRules::LoopPoint> LoopTrail;
 	float BuildFightBaseZ = 0.0f;  // height at which the current build fight started
+	bool bHasBuildFightBaseZ = false;
+	bool bEnemyIsHuman = false;    // persisted across Engage so KeepFight keeps 16s human grace when LOS breaks
 
 	// Human posture and pickup ritual (Syndicate BotTactics::Posture / BotPlayerStyle::PickupWait).
 	BotRules::CrouchRhythm Posture{};
@@ -267,6 +303,16 @@ struct BotBrainState
 	FVector RetreatSpot{};             // a spot where the enemy cannot see the bot (Syndicate FindRetreatSpot)
 	float RetreatSpotUntil = 0.0f;
 	bool bFarmActive = false;          // a farm goal picked by the prop branch is in progress (telemetry: what replaces it)
+	void* FarmResume = nullptr;        // a prop it was chopping when something else took over: it goes back to it
+	FVector FarmResumePos{};
+	float FarmResumeUntil = 0.0f;
+	float PushUntil = 0.0f;            // ramping at its enemy: shotgun out and close in (MaybeEquip, DecideEngage)
+	float HopEvery = -1.0f, NextHopAt = 0.0f; // how often this one hops while running (0 = never; rolled once)
+	int PickaxeRunner = -1;            // runs about with the pickaxe out when it is quiet (rolled once)
+	float NextPickaxeAt = 0.0f;
+	bool bScanBack = false;            // this glance goes right round behind
+	long long Building = 0;            // the building it is going through (FindNearestChest)
+	float BuildingUntil = 0.0f;
 	float FarmPickAt = 0.0f;
 	bool bFarmReached = false;         // the farm goal got the bot within swinging distance of its prop at least once
 	int FarmWood0 = 0, FarmWoodPeak = 0;   // wood in the bag when the goal was picked, and the most it held during the goal (building spends wood, so the end value understates what swinging gave)
@@ -325,6 +371,13 @@ struct BotBrainState
 	int RoofBreaks = 0;                       // roofs smashed through to get at a chest underneath
 	float NextRoofBreak = 0.0f;
 	int KillsSeen = 0;                        // kills already reacted to (see the dance in DecideWalking)
+	int KillsCovered = 0;                     // kills already considered for taking cover (MaybeBuild)
+	float KillCoverAt = 0.0f;                 // when to box up after a kill, 0 = not going to
+	float CoverBuildAt = 0.0f;                // last cover queued that a heal must wait for (after a kill, a box wall replaced)
+	FVector BoxCentre{};                      // the tile of the last box (x, y) and its floor level (z), for keeping it closed
+	bool bBoxHasRoof = false;
+	int BoxRepairs = 0;
+	float NextBoxRepair = 0.0f;
 	float DanceAt = 0.0f, DanceUntil = 0.0f;  // dancing over a kill: when it starts, and how long the weapon stays away
 	float HealStart = 0.0f;      // when the current heal began, 0 = not healing
 	float HealUse = 0.0f;
@@ -411,6 +464,8 @@ struct BotBrainState
 	FVector RampStand{};                  // where it stands to start
 	int RampPlaced = 0, RampWanted = 0, RampFails = 0;
 	bool bRampWalls = false;              // a wall at the top of every ramp (taking fire)
+	bool bRampRealigned = false;          // it already went back to the foot once after walking past the ramp
+	const char* RampRefusal = "";         // why the last ramp piece was refused
 	float RampUntil = 0.0f, RampNextPiece = 0.0f, RampBest = -1e9f, RampProgressAt = 0.0f, RampJumpAt = 0.0f;
 	float NextRampPlan = 0.0f;            // earliest time for another plan
 	const char* RampWhy = "";
@@ -542,6 +597,10 @@ struct BotBrainState
 	float PeekYaw = 0.0f;
 	struct FAimSample { float Time; FVector Pos; };
 	std::vector<FAimSample> AimTrack; // where AimTrackPawn has been while in sight: what the bot aims by
+	bool bAimTargetAirborne = false;
+	float RocketFireAt = 0.0f, NextRocketAt = 0.0f, RocketImpactAt = 0.0f; // a shot being lined up; the rocket in flight
+	FVector RocketAim{}, RocketImpact{};
+	float LastPeekSide = 0.0f, LastPeekAt = 0.0f; // stepping out from cover (PeekSide)
 	void* AimTrackPawn = nullptr;
 	float LapseUntil = 0.0f;     // the crosshair has slipped off the target
 	float NextLapse = 0.0f;
@@ -553,9 +612,12 @@ struct BotBrainState
 	std::vector<uint8_t> NavJump;   // parallel to NavPath: the way to that waypoint is a hop
 	float NearTarget = 0.0f, NearBest = 1e9f, NearSince = 0.0f;
 	float NextFightJump = 0.0f;
+	float MeleeBaitUntil = 0.0f;
+	float NextMeleeBait = 0.0f;
 	float NextPeek = 0.0f;
 	float NextRetreatWall = 0.0f;    // retreating under fire: when the next wall behind it is due
 	int RetreatWalls = 0;            // walls put up in this retreat (at most three)
+	float MoveYaw = 0.0f, MoveYawTime = -100.0f;   // walking: the run direction actually applied, eased towards the one asked for
 	float NextScanGlance = 0.0f;  // a look around in a lull of the fight (see MaybeScanGlance)
 	FVector ThirdPartyPos{};           // where a shot from somebody other than the current target came from
 	float ThirdPartyAt = -100.0f;
@@ -652,6 +714,12 @@ struct BotBrainState
 	bool bIgnoredLostSight = false;           // the ignored enemy has been out of sight since
 	float DecidedAt = -100.0f;                // when it last made that decision
 	float HurtAt = -100.0f;                   // last time something other than the storm hurt it
+	float ShotAtAt = -100.0f;                 // last time a real player's shot passed close by (hit or not)
+	float ShotAtSeen = 0.0f;                  // the newest shot already checked
+	float ShotAtHandled = -100.0f;            // the near miss the hit reaction has answered
+	FVector ShotAtFrom{};                     // ... and where it came from
+	float NextEncloseCheck = 0.0f;            // walled in by its own pieces in the storm (MaybeBreakOut)
+	void* ExitDoor = nullptr;                 // the wall it edited into a door to get out (does not count as a closed side)
 	void* FoughtPawn = nullptr;               // who it last fought or was shot by...
 	float FoughtUntil = 0.0f;                 // ...and until when seeing them again means picking the fight back up
 	bool bIgnoredUnarmed = false;             // the enemy it is ignoring was let go while it had no gun
@@ -662,6 +730,35 @@ struct BotBrainState
 	std::vector<SightMemo> PickupSight;                      // recent line-of-sight answers for loot on the ground (a trace per item per tick would be too much)
 	void* AimHistoryTarget = nullptr;
 	std::deque<std::pair<float, FVector>> AimHistory;       // where its target was a moment ago: a hand can only follow what the eye saw
+
+	// a chest under the floor it stands on: the piece to smash through (set by SearchChest, acted on by the next decision)
+	AActor* ChestFloorPiece = nullptr;
+	float ChestFloorAt = 0.0f;
+	int64_t ChestDigKey = 0;
+	int ChestDigs = 0;
+
+	// stuck again and again in one place (circling): stop, look round and up, then roll a way out (StartStuckLook / StepStuckLook)
+	int StuckStreak = 0;
+	FVector StuckStreakPos{};
+	float StuckStreakAt = -100.0f;
+	float LookAroundUntil = 0.0f, LookAroundStart = 0.0f, LookAroundYaw0 = 0.0f;
+	int StuckChoice = 0;             // 1 pickaxe out, 2 stairs, 3 harvest then stairs
+	FVector StuckGoal{};
+	float NextTrapAt = 0.0f;         // traps: the next moment it may think about placing one
+	float HideSeenSince = 0.0f;      // hiding, but the enemy has had it in view since then (the hide is not hiding)
+	float NoHideUntil = 0.0f;        // after that: no hiding from this enemy for a while, it fights
+	float AlertUntil = 0.0f;         // heard shots close by: alert (wider, faster looking) until
+	float LastLoudHandled = 0.0f;    // the last gunshot it reacted to
+	float AttnUntil = 0.0f, AttnYaw = 0.0f; // a glance towards a sound or a shot that went by, outside fights
+	float PadJumpAt = 0.0f;          // a launch pad was put under it: hop onto it then
+	float LaunchSeenAt = 0.0f;       // flung upwards (launch pad): skydive once it starts to come down
+	int TrapsPlaced = 0;
+	float FollowUpUntil = 0.0f;      // after a shotgun hit that left the enemy weak: the faster gun out to finish (FireShot / MaybeEquip)
+	float StairsAfterUntil = 0.0f;   // harvest-then-stairs: build the stairs once the harvest is done (until then)
+
+	// facing outside aimed fire turns like a person's: it speeds up into a turn and eases out of it (SmoothTurn)
+	float FaceYawVel = 0.0f;
+	float MoveYawVel = 0.0f;
 
 	// materials, building and hunting
 	AActor* HarvestActor = nullptr;
@@ -717,6 +814,7 @@ struct BotObservation
 	bool bLeftClear = true;
 	bool bRightClear = true;
 	int WoodCount = 0;
+	int BuildMats = 0;   // wood + stone + metal: what it can build with (a piece is made of wood while there is any, then stone, then metal)
 	int StoneCount = 0;
 	int MetalCount = 0;
 	int SelfTeam = -1;
@@ -737,8 +835,12 @@ struct BotObservation
 	float EnemyDist = 1e9f;
 	bool bEnemyVisible = false;
 	bool bEnemyShootable = false;    // visible, and nothing between the gun and them
+	bool bEnemyAirborne = false;     // gliding or falling, well off the ground
+	UObject* LauncherDef = nullptr; FGuid LauncherGuid{}; int Rockets = 0; // a rocket launcher carried, and what it can fire
+	BotRules::Loadout Guns{};        // the kinds of gun carried
 	bool bEnemyIsHuman = false;
 	bool bEnemyAimingAtMe = false;   // a real player is pointing at this bot
+	bool bHeardLoud = false;         // the sound it heard is gunfire (not a footstep or a chest)
 	bool bProjectile = false;        // something fast is flying at this bot
 	float ProjTime = 99.0f;          // seconds until it gets here
 	float ProjDirX = 0.0f, ProjDirY = 0.0f;
@@ -746,6 +848,7 @@ struct BotObservation
 	float EnemyHealth = 100.0f;
 	float EnemyShield = 0.0f;
 	int EnemyWeaponScore = 0;
+	float EnemyLastFired = -100.0f;  // when the enemy last fired or swung (for reading/dodging pickaxe swings)
 
 	// a sound worth checking out
 	bool bHeardSound = false;
@@ -776,6 +879,10 @@ struct BotObservation
 	UObject* BestCloseGunDef = nullptr; FGuid BestCloseGunGuid{};
 	UObject* BestLongGunDef = nullptr; FGuid BestLongGunGuid{};
 	float BestCloseDamage = 0.0f, BestLongDamage = 0.0f;
+	UObject* BestSprayGunDef = nullptr; FGuid BestSprayGunGuid{}; float BestSprayDps = 0.0f; // the follow-up after a shotgun hit (no shotgun, no sniper)
+	int TrapCount = 0; UObject* TrapDef = nullptr; FGuid TrapGuid{};                          // traps carried (one of them to place)
+	UObject* TrapByRole[6] = {}; FGuid TrapGuidByRole[6] = {};                                // by TrapRoleOf: 1 damage, 2 campfire, 3 launch pad, 4 turret, 5 bouncer
+	EBotItemKind PickupKind = EBotItemKind::Other;                                            // what the chosen floor item is
 	int BestGunScore = 0;
 	bool bHoldingGun = false;
 	bool bHoldingBestGun = false;
@@ -804,6 +911,7 @@ struct BotPawnInfo
 	float Speed = 0.0f;      // how fast it moved since the last scan
 	float LastFired = -100.0f; // when its weapon last made a noise
 	float AimYaw = 0.0f;       // where a real player is looking (not read for bots)
+	float AimPitch = 0.0f;
 	bool bAimKnown = false;
 };
 
@@ -920,7 +1028,7 @@ namespace BotBrain
 	inline constexpr float MaxReach = 115000.0f; // the farthest a dive from bus height can cover (about 33s of fall at 3200 a second)
 	// Farming picks a prop while the bag holds less than this and ends the goal when it holds this much. They were 300 and 250 (iter9 raised one and not the other), so a bot
 	// with 250-299 wood picked a prop and finished the goal in the same instant, again and again: iter14's log had one bot at 251 wood picking nine props in 1.2 s.
-	inline constexpr int FarmWoodTarget = 300;
+	inline constexpr int FarmWoodTarget = 500; // players in the Season 7 videos held about 400 four minutes in (autoimprove/video/RESEARCH.md)
 	inline constexpr float ChestSearchRadius = 6000.0f;
 	inline constexpr float PickupSearchRadius = 2500.0f;
 	inline constexpr float EngageRange = 3000.0f;
@@ -946,6 +1054,9 @@ namespace BotBrain
 	// ---- shared perception (refreshed once per tick for all bots) ----
 	inline std::vector<FVector> gChests;
 	inline std::vector<ABuildingContainer*> gChestActors; // parallel to gChests
+	inline std::vector<long long> gChestBuilding;        // parallel to gChests: chests of one building share a key (BotRules::GroupBuildings)
+	inline std::unordered_map<long long, std::pair<void*, float>> gBuildingClaims; // who is in a building, until when
+	inline std::set<long long> gDropBuildings;           // buildings somebody has already chosen to land on this match
 	inline std::vector<int> gChestPoi;                    // parallel to gChests, index into gPois (-1 unknown)
 	inline std::vector<BotPoi> gPois;
 	// Which containers are already opened (by anybody, bots and humans alike) and how many unopened ones each POI still has. Rebuilt by every
@@ -985,7 +1096,14 @@ namespace BotBrain
 			gFailedGoals.erase(gFailedGoals.begin());
 		gFailedGoals.push_back({ At, Now + 30.0f });
 	}
-	inline int64_t ChestKey(const FVector& P) { return ((int64_t)((int)std::floor(P.X / 100.0f)) << 32) ^ (uint32_t)((int)std::floor(P.Y / 100.0f)); }
+	// Include Z-bucket (250u) so chests on different floors of a multi-story building do not share one key.
+	inline int64_t ChestKey(const FVector& P)
+	{
+		const int64_t X = (int64_t)(int)std::floor(P.X / 100.0f);
+		const int64_t Y = (int64_t)(int)std::floor(P.Y / 100.0f);
+		const int64_t Z = (int64_t)(int)std::floor(P.Z / 250.0f);
+		return (X << 36) ^ ((Y & 0xFFFFFFFLL) << 8) ^ (Z & 0xFFLL);
+	}
 	inline float gNextChestScan = 0.0f;
 
 	// What becomes of the chests the bots set off for: every outcome is counted by name, the first ones of each kind are logged with where the bot and
@@ -1033,25 +1151,35 @@ namespace BotBrain
 	inline std::vector<BotVehicle> gVehicles; // nearby vehicles, refreshed with the world scan
 	inline float gNextVehicleScan = 0.0f;
 
-	// A real lobby thins out slowly: about 90% left a minute after the bus, 70% at three minutes, half at six. If the bots are killing each
-	// other faster than that, they get more peaceful (0 = nobody starts a fight, 1 = business as usual); fights already under way still finish.
+	// How fast a lobby thins out. Measured off Season 7 videos (autoimprove/video/PACING.md): casual matches had about 60 of 99 left two
+	// minutes after the bus, 40 at four, 30 at six and 15 at ten, a time constant of about 290 s. It was 560 (half the lobby still there at
+	// six minutes), so from the middle of a match on the bots counted as ahead of the pace and stopped looking for each other. If the bots are
+	// killing each other faster than that, they get more peaceful (0 = nobody starts a fight, 1 = business as usual); fights already under way still finish.
 	inline float gFightClockStart = 0.0f;
-	inline float gPaceSeconds = 560.0f;
+	inline float gPaceSeconds = 290.0f;
 	inline float gGovernor = 1.0f;
 	inline float gGovernorAt = -10.0f;
 	inline int gGovernorAlive = 0;
+	inline int gGovernorPeakAlive = 0;
 
 	inline float FightGovernor(float Now, EAthenaGamePhase Phase)
 	{
 		if (Phase == EAthenaGamePhase::Aircraft && gFightClockStart <= 0.0f)
+		{
 			gFightClockStart = Now;
+			gGovernorPeakAlive = 0;
+		}
 		else if (Phase == EAthenaGamePhase::Warmup || Phase == EAthenaGamePhase::None)
+		{
 			gFightClockStart = 0.0f;
+			gGovernorAt = -10.0f;
+			gGovernorPeakAlive = 0;
+		}
 
 		if (gFightClockStart <= 0.0f)
 			return 1.0f;
 
-		if (Now - gGovernorAt < 1.0f)
+		if (Now >= gGovernorAt && Now - gGovernorAt < 1.0f)
 			return gGovernor;
 
 		gGovernorAt = Now;
@@ -1063,8 +1191,10 @@ namespace BotBrain
 				++Alive;
 		}
 
-		const float Elapsed = Now - gFightClockStart;
-		const float Target = (std::max)(6.0f, 100.0f * std::exp(-Elapsed / gPaceSeconds));
+		gGovernorPeakAlive = (std::max)(gGovernorPeakAlive, Alive);
+		const float Elapsed = (std::max)(0.0f, Now - gFightClockStart);
+		const float StartAlive = (float)(std::max)(gGovernorPeakAlive, 12);
+		const float Target = (std::max)(6.0f, StartAlive * std::exp(-Elapsed / (BotOff(256) ? 560.0f : gPaceSeconds)));
 		gGovernorAlive = Alive;
 		gGovernor = (std::max)(0.0f, (std::min)(1.0f, ((float)Alive - Target) / 8.0f + 0.15f));
 		return gGovernor;
@@ -1082,7 +1212,7 @@ namespace BotBrain
 	inline std::vector<BotProjectile> gProjectiles;
 	inline float gNextProjectileScan = 0.0f;
 
-	struct BotSound { FVector Pos; float Time; float Radius; void* Source; int Team; };
+	struct BotSound { FVector Pos; float Time; float Radius; void* Source; int Team; bool bHuman = false; };
 	inline std::vector<BotSound> gSounds; // recent gunshots and chest openings, for the bots to hear
 	inline std::unordered_map<void*, float> gSeenFiredTime; // last real-player gunshot turned into a sound event
 
@@ -1194,9 +1324,27 @@ namespace BotBrain
 		return true;
 	}
 
-	inline void AddSoundNow(const FVector& Pos, float Radius, void* Source, int Team)
+	inline void AddSoundNow(const FVector& Pos, float Radius, void* Source, int Team, bool bHuman = false)
 	{
-		gSounds.push_back(BotSound{ Pos, UGameplayStatics::GetTimeSeconds(GetWorld()), Radius, Source, Team });
+		const float Now = UGameplayStatics::GetTimeSeconds(GetWorld());
+
+		// Deduplicate rapid reports from the same source (e.g. ammo delta + LastFiredTime) so
+		// one gunshot does not burn two slots in the 64-entry gSounds buffer.
+		for (auto It = gSounds.rbegin(); It != gSounds.rend(); ++It)
+		{
+			if (Now - It->Time > 0.15f)
+				break;
+			if (It->Source == Source && Source != nullptr)
+			{
+				It->Pos = Pos;
+				It->Time = Now;
+				It->Radius = (std::max)(It->Radius, Radius);
+				It->bHuman = It->bHuman || bHuman;
+				return;
+			}
+		}
+
+		gSounds.push_back(BotSound{ Pos, Now, Radius, Source, Team, bHuman });
 		ReportAINoise(Pos, Radius, Source);
 
 		if (gSounds.size() > 64)
@@ -1207,6 +1355,27 @@ namespace BotBrain
 	inline std::unordered_map<void*, FVector> gThreatPos;                   // victim pawn -> where the last outside shot came from
 	inline std::unordered_map<void*, float> gThreatTime;
 	inline std::unordered_map<void*, void*> gThreatPawn;                    // ... and whose it was (only compared with live pawns, never used as one)
+
+	// A real player's shots, as lines: where from and which way (their view when they fired). A bot a shot passes close to has been shot at, hit or not
+	// (the user, 2026-12-10: "i missed multiple shots shooting at one and got ignored when we were out of the circle"). Before this only damage counted.
+	struct BotHumanShot { void* Pawn = nullptr; FVector From{}; FVector Dir{}; int Team = -1; float Time = 0.0f; };
+	inline std::vector<BotHumanShot> gHumanShots;
+
+	inline void NoteHumanShot(void* Pawn, const FVector& From, float Yaw, float Pitch, int Team, float Now)
+	{
+		const float Cp = std::cos(Pitch * 0.0174532925f);
+		const FVector Dir{ Cp * std::cos(Yaw * 0.0174532925f), Cp * std::sin(Yaw * 0.0174532925f), std::sin(Pitch * 0.0174532925f) };
+
+		for (auto& Shot : gHumanShots)
+		{
+			// the same shot seen twice (the ammo count and the engine's LastFiredTime both report it)
+			if (Shot.Pawn == Pawn && Now - Shot.Time < 0.05f)
+				return;
+		}
+
+		gHumanShots.erase(std::remove_if(gHumanShots.begin(), gHumanShots.end(), [Now](const BotHumanShot& Shot) { return Now - Shot.Time > 2.0f; }), gHumanShots.end());
+		gHumanShots.push_back({ Pawn, From, Dir, Team, Now });
+	}
 
 	inline void NoteAttacker(AFortPlayerPawnAthena* Victim, AFortPlayerPawnAthena* Attacker)
 	{
@@ -1309,6 +1478,27 @@ namespace BotBrain
 		Info.bMetal = Contains(Path, "metalitemdata");
 		static auto WeaponDefClass = FindObject<UClass>(L"/Script/FortniteGame.FortWeaponItemDefinition");
 
+		// floor loot that is not a gun or a heal: materials, ammo and traps (traps are a kind of weapon definition, so before the weapon test).
+		// Bots used to walk only to guns and heals and left a chest's ammo and materials on the floor (the user, 2026-12-11).
+		{
+			static auto TrapDefClass = FindObject<UClass>(L"/Script/FortniteGame.FortTrapItemDefinition");
+			const bool bTrap = (TrapDefClass && Def->IsA(TrapDefClass)) || Contains(Path, "/traps/") || Contains(Path, "/tid_");
+
+			if (Info.bWood || Info.bStone || Info.bMetal || bTrap || Contains(Path, "/ammo/") || Contains(Path, "ammodata"))
+			{
+				Info.Kind = bTrap ? EBotItemKind::Trap : ((Info.bWood || Info.bStone || Info.bMetal) ? EBotItemKind::Material : EBotItemKind::Ammo);
+				Info.Score = bTrap ? 30 : (Info.Kind == EBotItemKind::Material ? 28 : 10);
+				Info.bWeaponDef = WeaponDefClass && Def->IsA(WeaponDefClass);
+
+				static int Logged = 0;
+
+				if (++Logged <= 12)
+					LOG_INFO(LogBots, "BotItem: {} -> {}", Def->GetPathName(), bTrap ? "trap" : (Info.Kind == EBotItemKind::Material ? "material" : "ammo"));
+
+				return gItemInfo.emplace(Def, Info).first->second;
+			}
+		}
+
 		// healing items (the names are matched on the path; the first few are logged so a wrong match is easy to spot)
 		if (Contains(Path, "/consumables/"))
 		{
@@ -1351,7 +1541,9 @@ namespace BotBrain
 				int TypeBonus = 0;
 
 				// rates and damages from AthenaRangedWeapons (cooked S7): FiringRate is shots/s, DmgPB point-blank per pellet
-				if (Contains(Path, "shotgun")) { Info.Kind = EBotItemKind::Gun; Info.bShotgun = true; Info.Range = 1300.0f; Info.Interval = 1.0f / 0.7f; TypeBonus = 4; Info.Damage = 10.0f * 10.0f; } // 10 pellets x 10
+				// rocket launchers are not guns to the bot (no hit-scan, no spraying): a tool against builds (MaybeRocket). Grenade launchers are left alone.
+				if (Contains(Path, "launcher_rocket") || Contains(Path, "launcher_military")) { if (!BotOff(512)) { Info.Kind = EBotItemKind::Launcher; Info.Score = 60; } }
+				else if (Contains(Path, "shotgun")) { Info.Kind = EBotItemKind::Gun; Info.bShotgun = true; Info.Range = 1300.0f; Info.Interval = 1.0f / 0.7f; TypeBonus = 4; Info.Damage = 10.0f * 10.0f; } // 10 pellets x 10
 				else if (Contains(Path, "sniper")) { Info.Kind = EBotItemKind::Gun; Info.Range = 5000.0f; Info.Interval = 1.0f / 1.2f; TypeBonus = 2; Info.Damage = 78.0f; Info.bSniper = true; }
 				else if (Contains(Path, "assault") || Contains(Path, "rifle")) { Info.Kind = EBotItemKind::Gun; Info.Range = 3500.0f; Info.Interval = 1.0f / 5.5f; TypeBonus = 6; Info.Damage = 33.0f; }
 				else if (Contains(Path, "smg") || Contains(Path, "submachine")) { Info.Kind = EBotItemKind::Gun; Info.Range = 2500.0f; Info.Interval = 0.17f; TypeBonus = 5; Info.Damage = 19.0f; }
@@ -1368,6 +1560,26 @@ namespace BotBrain
 		}
 
 		return gItemInfo.emplace(Def, Info).first->second;
+	}
+
+	// What a trap is for (from its path; 7.30 has the damage trap, the cozy campfire, the launch pad, the mounted turret and the bouncer):
+	// 1 damage (spikes, anything unknown), 2 campfire (heals whoever stands at it), 3 launch pad (into the sky), 4 mounted turret, 5 bouncer (a hop up).
+	inline int TrapRoleOf(UObject* Def)
+	{
+		if (!Def)
+			return 0;
+
+		static std::unordered_map<UObject*, int> Roles;
+		auto Found = Roles.find(Def);
+
+		if (Found != Roles.end())
+			return Found->second;
+
+		const std::string Path = Lower(Def->GetPathName());
+		const int Role = Contains(Path, "campfire") ? 2 : (Contains(Path, "launch") ? 3 : (Contains(Path, "turret") ? 4 : ((Contains(Path, "jump") || Contains(Path, "bounc")) ? 5 : 1)));
+		static const char* RoleNames[6] = { "not used", "a damage trap", "a campfire", "a launch pad", "a turret", "a bouncer" };
+		LOG_INFO(LogBots, "BotTrap: {} counts as {}", Def->GetPathName(), RoleNames[Role]);
+		return Roles.emplace(Def, Role).first->second;
 	}
 
 	// ===========================================================================
@@ -1416,7 +1628,12 @@ namespace BotBrain
 		static auto HitTimeOffset = FindOffsetStruct("/Script/Engine.HitResult", "Time", false);
 		static auto HitPointOffset = FindOffsetStruct("/Script/Engine.HitResult", "ImpactPoint", false);
 
-		std::vector<uint8_t> Params(ParamsSize + 64, 0);
+		static thread_local std::vector<uint8_t> Params;
+		const size_t NeededSize = (size_t)ParamsSize + 64;
+		if (Params.size() < NeededSize)
+			Params.resize(NeededSize, 0);
+		else
+			std::fill(Params.begin(), Params.begin() + NeededSize, 0);
 
 		*(UObject**)(Params.data() + WorldContextOffset) = Context;
 		*(FVector*)(Params.data() + StartOffset) = Start;
@@ -1610,6 +1827,7 @@ namespace BotBrain
 	inline bool gNavScanDone = false;             // the frontier ran dry at least once
 	inline bool gNavDirty = false;
 	inline int gNavSaveTick = 0;
+	inline int gNavSavedNodes = 0, gCoarseSavedNodes = 0;   // what the files on disk hold
 	inline AActor* gNavTracePawn = nullptr;       // any live pawn to cast the rays from
 	inline long long gNavRays = 0;
 	inline int gNavNodes = 0;
@@ -1719,7 +1937,12 @@ namespace BotBrain
 		if (!TraceFn || !LibraryDefault || WorldOffset == -1 || StartOffset == -1 || EndOffset == -1 || RadiusOffset == -1 || HalfOffset == -1 || ReturnOffset == -1 || OutHitOffset == -1)
 			return false;
 
-		std::vector<uint8_t> Params(ParamsSize + 64, 0);
+		static thread_local std::vector<uint8_t> Params;
+		const size_t NeededSize = (size_t)ParamsSize + 64;
+		if (Params.size() < NeededSize)
+			Params.resize(NeededSize, 0);
+		else
+			std::fill(Params.begin(), Params.begin() + NeededSize, 0);
 		*(UObject**)(Params.data() + WorldOffset) = gNavTracePawn;
 		*(FVector*)(Params.data() + StartOffset) = From;
 		*(FVector*)(Params.data() + EndOffset) = To;
@@ -1809,7 +2032,12 @@ namespace BotBrain
 			LOG_INFO(LogBots, "BotUnseen: pawn-shaped sweeps use the pawn capsule's collision profile (name index {})", *(int*)Profile);
 		}
 
-		std::vector<uint8_t> Params(ParamsSize + 64, 0);
+		static thread_local std::vector<uint8_t> Params;
+		const size_t NeededSize = (size_t)ParamsSize + 64;
+		if (Params.size() < NeededSize)
+			Params.resize(NeededSize, 0);
+		else
+			std::fill(Params.begin(), Params.begin() + NeededSize, 0);
 		*(UObject**)(Params.data() + WorldOffset) = Pawn;
 		*(FVector*)(Params.data() + StartOffset) = From;
 		*(FVector*)(Params.data() + EndOffset) = To;
@@ -1941,8 +2169,24 @@ namespace BotBrain
 		return true;
 	}
 
+	// Game-thread work that takes longer than this is logged ("BotHitch"): the way to find the next lag spike.
+	struct HitchTimer
+	{
+		const char* What;
+		double Start;
+		HitchTimer(const char* InWhat) : What(InWhat), Start(PerfNow()) {}
+		~HitchTimer()
+		{
+			const double Took = PerfNow() - Start;
+
+			if (Took > 40.0)
+				LOG_INFO(LogBots, "BotHitch: {} took {:.0f} ms", What, Took);
+		}
+	};
+
 	inline void SaveCoarseCache()
 	{
+		HitchTimer Timer("saving the coarse map");
 		FILE* File = nullptr;
 		fopen_s(&File, gCoarseDone ? "bot_nav_coarse7.bin" : "bot_nav_coarse7.partial.bin", "wb");
 
@@ -1962,46 +2206,10 @@ namespace BotBrain
 		}
 
 		fclose(File);
+		gCoarseSavedNodes = gCoarseNodes;
 		LOG_INFO(LogBots, "BotNav: saved the coarse map: {} tiles, {} nodes ({})", (int)Count, gCoarseNodes, gCoarseDone ? "complete" : "unfinished");
 	}
 
-	inline void LoadCoarseCache()
-	{
-		FILE* File = nullptr;
-		fopen_s(&File, "bot_nav_coarse7.bin", "rb");
-
-		if (!File)
-			return;
-
-		uint32_t Magic = 0, Count = 0;
-
-		if (fread(&Magic, 4, 1, File) != 1 || fread(&Count, 4, 1, File) != 1 || Magic != 0x434F4152)
-		{
-			fclose(File);
-			return;
-		}
-
-		for (uint32_t i = 0; i < Count; ++i)
-		{
-			int64_t Key = 0;
-			CoarseTileData T;
-			T.Z.resize(CoarseTileNodes);
-			T.State.resize(CoarseTileNodes);
-			T.Edge.resize(CoarseTileNodes);
-
-			if (fread(&Key, 8, 1, File) != 1 || fread(T.Z.data(), 4, CoarseTileNodes, File) != (size_t)CoarseTileNodes || fread(T.State.data(), 1, CoarseTileNodes, File) != (size_t)CoarseTileNodes || fread(T.Edge.data(), 1, CoarseTileNodes, File) != (size_t)CoarseTileNodes)
-				break;
-
-			for (int n = 0; n < CoarseTileNodes; ++n)
-				gCoarseNodes += T.State[n] >= 2 ? 1 : 0;
-
-			gCoarseTiles[Key] = std::move(T);
-		}
-
-		fclose(File);
-		gCoarseDone = true;
-		LOG_INFO(LogBots, "BotNav: loaded the coarse map: {} tiles, {} nodes", (int)gCoarseTiles.size(), gCoarseNodes);
-	}
 
 	// explores the coarse map; the first thing it does is lay a lattice of seeds over the island so that every piece of land gets some
 	inline void StepCoarseMap(int RayBudget)
@@ -2111,7 +2319,10 @@ namespace BotBrain
 		{
 			gCoarseDone = true;
 			LOG_INFO(LogBots, "BotNav: the coarse map is explored: {} tiles, {} nodes", (int)gCoarseTiles.size(), gCoarseNodes);
-			SaveCoarseCache();
+
+			if (gCoarseNodes - gCoarseSavedNodes > 2000)
+				SaveCoarseCache();
+
 		}
 	}
 
@@ -2384,6 +2595,7 @@ namespace BotBrain
 
 	inline void SaveNavCache()
 	{
+		HitchTimer Timer("saving the navigation map");
 		// an unfinished map never replaces a finished one
 		const char* FileName = gNavScanDone ? "bot_nav_cache7.bin" : "bot_nav_cache7.partial.bin";
 		FILE* File = nullptr;
@@ -2412,10 +2624,26 @@ namespace BotBrain
 
 		fclose(File);
 		gNavDirty = false;
+		gNavSavedNodes = gNavNodes;
 		LOG_INFO(LogBots, "BotNav: saved {} tiles ({} nodes, scan {}) to {}", (int)Count, gNavNodes, gNavScanDone ? "complete" : "unfinished", FileName);
 	}
 
-	inline void LoadNavCache()
+	// Reading the map (about 250 MB once the island is explored) on the game thread froze the server for seconds when the first bot appeared. A thread
+	// reads it into a staging area from server start, and the game thread takes it over when it is complete (TakeNavCache).
+	struct NavStage
+	{
+		std::unordered_map<int64_t, NavTileData> Tiles;
+		std::unordered_map<int64_t, CoarseTileData> Coarse;
+		std::deque<uint64_t> Frontier;
+		int Nodes = 0, CoarseNodes = 0;
+		bool bDone = false, bCoarse = false;
+	};
+
+	inline NavStage gNavStage;
+	inline std::atomic<bool> gNavStageReady = false;
+	inline bool gNavStarted = false, gNavTaken = false;
+
+	inline void ReadNavCache(NavStage& Stage)
 	{
 		FILE* File = nullptr;
 		fopen_s(&File, "bot_nav_cache7.bin", "rb");
@@ -2447,16 +2675,16 @@ namespace BotBrain
 				break;
 
 			for (int n = 0; n < NavTileNodes; ++n)
-				gNavNodes += T.State[n] >= 2 ? 1 : 0;
+				Stage.Nodes += T.State[n] >= 2 ? 1 : 0;
 
-			gNavTiles[Key] = std::move(T);
+			Stage.Tiles[Key] = std::move(T);
 		}
 
 		fclose(File);
-		gNavScanDone = Done != 0;
+		Stage.bDone = Done != 0;
 
 		// nodes reached but never expanded go back on the frontier, so an unfinished scan carries on
-		for (auto& Pair : gNavTiles)
+		for (auto& Pair : Stage.Tiles)
 		{
 			const int Tx = (int)(Pair.first >> 32), Ty = (int)(uint32_t)Pair.first;
 
@@ -2466,17 +2694,127 @@ namespace BotBrain
 					continue;
 
 				const int L = n % NavL, Cell = n / NavL;
-				gNavFrontier.push_back(NavPack(Tx * NavTile + Cell % NavTile, Ty * NavTile + Cell / NavTile, L));
+				Stage.Frontier.push_back(NavPack(Tx * NavTile + Cell % NavTile, Ty * NavTile + Cell / NavTile, L));
 			}
 		}
 
-		LOG_INFO(LogBots, "BotNav: loaded {} tiles ({} nodes) from bot_nav_cache.bin, scan {}, {} nodes still to expand", (int)gNavTiles.size(), gNavNodes, gNavScanDone ? "complete" : "unfinished", (int)gNavFrontier.size());
+		LOG_INFO(LogBots, "BotNav: loaded {} tiles ({} nodes) from bot_nav_cache.bin, scan {}, {} nodes still to expand", (int)Stage.Tiles.size(), Stage.Nodes, Stage.bDone ? "complete" : "unfinished", (int)Stage.Frontier.size());
+	}
+
+	inline void ReadCoarseCache(NavStage& Stage)
+	{
+		FILE* File = nullptr;
+		fopen_s(&File, "bot_nav_coarse7.bin", "rb");
+
+		if (!File)
+			return;
+
+		uint32_t Magic = 0, Count = 0;
+
+		if (fread(&Magic, 4, 1, File) != 1 || fread(&Count, 4, 1, File) != 1 || Magic != 0x434F4152)
+		{
+			fclose(File);
+			return;
+		}
+
+		for (uint32_t i = 0; i < Count; ++i)
+		{
+			int64_t Key = 0;
+			CoarseTileData T;
+			T.Z.resize(CoarseTileNodes);
+			T.State.resize(CoarseTileNodes);
+			T.Edge.resize(CoarseTileNodes);
+
+			if (fread(&Key, 8, 1, File) != 1 || fread(T.Z.data(), 4, CoarseTileNodes, File) != (size_t)CoarseTileNodes || fread(T.State.data(), 1, CoarseTileNodes, File) != (size_t)CoarseTileNodes || fread(T.Edge.data(), 1, CoarseTileNodes, File) != (size_t)CoarseTileNodes)
+				break;
+
+			for (int n = 0; n < CoarseTileNodes; ++n)
+				Stage.CoarseNodes += T.State[n] >= 2 ? 1 : 0;
+
+			Stage.Coarse[Key] = std::move(T);
+		}
+
+		fclose(File);
+		Stage.bCoarse = true;
+		LOG_INFO(LogBots, "BotNav: loaded the coarse map: {} tiles, {} nodes", (int)Stage.Coarse.size(), Stage.CoarseNodes);
+	}
+
+	inline void StartNavLoad()
+	{
+		if (gNavStarted || !gNavGridEnabled)
+			return;
+
+		gNavStarted = true;
+		std::thread([]
+		{
+			const double Start = PerfNow();
+
+			try
+			{
+				ReadNavCache(gNavStage);
+				ReadCoarseCache(gNavStage);
+			}
+			catch (...)
+			{
+				gNavStage = NavStage{};
+				LOG_ERROR(LogBots, "BotNav: reading the cached map failed; exploring from nothing");
+			}
+
+			LOG_INFO(LogBots, "BotNav: the cache was read in {:.0f} ms, off the game thread", PerfNow() - Start);
+			gNavStageReady = true;
+		}).detach();
+	}
+
+	// false while the thread is still reading
+	inline bool TakeNavCache()
+	{
+		if (gNavTaken)
+			return true;
+
+		StartNavLoad();
+
+		if (!gNavStageReady)
+			return false;
+
+		HitchTimer Timer("taking over the navigation map");
+		gNavTaken = true;
+
+		// (a stuck bot may have seeded a few tiles in the meantime; the file's version wins)
+		if (gNavTiles.empty())
+			gNavTiles = std::move(gNavStage.Tiles);
+		else
+			for (auto& Pair : gNavStage.Tiles)
+				gNavTiles[Pair.first] = std::move(Pair.second);
+
+		if (gCoarseTiles.empty())
+			gCoarseTiles = std::move(gNavStage.Coarse);
+		else
+			for (auto& Pair : gNavStage.Coarse)
+				gCoarseTiles[Pair.first] = std::move(Pair.second);
+
+		gNavNodes += gNavStage.Nodes;
+		gCoarseNodes += gNavStage.CoarseNodes;
+		gNavSavedNodes = gNavStage.Nodes;
+		gCoarseSavedNodes = gNavStage.CoarseNodes;
+		gNavFrontier.insert(gNavFrontier.end(), gNavStage.Frontier.begin(), gNavStage.Frontier.end());
+		gNavStage.Frontier.clear();
+
+		if (gNavStage.bDone)
+			gNavScanDone = true;
+
+		if (gNavStage.bCoarse)
+		{
+			gCoarseDone = true;
+			gCoarseLattice = -1;
+		}
+
+		return true;
 	}
 
 	// explores the map, within a ray budget per frame
 	inline void StepNavMap()
 	{
-		if (!gNavGridEnabled || !gNavTracePawn)
+		if (!gNavGridEnabled || !gNavTracePawn || !TakeNavCache())
 			return;
 
 		long long Used = 0;
@@ -2609,7 +2947,7 @@ namespace BotBrain
 			LOG_INFO(LogBots, "BotNav: the map is explored: {} tiles, {} nodes, {} rays", (int)gNavTiles.size(), gNavNodes, gNavRays);
 			SaveNavCache();
 		}
-		else if (gNavDirty && ++gNavSaveTick % 3600 == 0)
+		else if (gNavDirty && ++gNavSaveTick % 3600 == 0 && (!gNavScanDone || gNavNodes - gNavSavedNodes > 50000))
 		{
 			SaveNavCache();
 		}
@@ -2618,21 +2956,10 @@ namespace BotBrain
 	// every container is somewhere a bot is going to stand, so the map grows from each of them (the containers show up over the first minute or so)
 	inline void SeedNavMap()
 	{
-		static bool bLoaded = false;
 		static size_t Seeded = 0;
 
-		if (!gNavGridEnabled)
+		if (!gNavGridEnabled || !TakeNavCache())
 			return;
-
-		if (!bLoaded)
-		{
-			bLoaded = true;
-			LoadNavCache();
-			LoadCoarseCache();
-
-			if (gCoarseDone)
-				gCoarseLattice = -1;
-		}
 
 		if (gChests.size() < Seeded)
 			Seeded = 0; // the containers were scanned again
@@ -2891,6 +3218,12 @@ namespace BotBrain
 		bool bFound = false;
 		int Expanded = 0;
 
+		// The node nearest a chest is often a stray seeded inside it, which nothing can walk to, while the floor right beside it is connected
+		// (checked against the saved map: every ground-level "cannot be walked to" in the match of 2026-12-13 was this). So the first node reached
+		// within a step or two of the goal is kept, and used if the exact one cannot be reached.
+		int64_t Beside = -1;
+		const bool bMayEndBeside = !BotOff(16384) && bEndZKnown && !bStaged;
+
 		while (!Open.empty() && Expanded < 60000)
 		{
 			const uint32_t C = Open.top().second;
@@ -2909,6 +3242,15 @@ namespace BotBrain
 			}
 
 			const int L = (int)(C % NavL), Cell = (int)(C / NavL), Gx = MinX + Cell % W, Gy = MinY + Cell / W;
+
+			if (bMayEndBeside && Beside < 0)
+			{
+				auto BT = NavGetTile(Gx, Gy, false);
+				const float Bx = (Gx + 0.5f) * NavCell - Goal.X, By = (Gy + 0.5f) * NavCell - Goal.Y;
+
+				if (BT && Bx * Bx + By * By <= 180.0f * 180.0f && std::fabs(BT->Z[NavIndex(Gx, Gy, L)] - Goal.Z) <= 120.0f)
+					Beside = (int64_t)C;
+			}
 			auto T = NavGetTile(Gx, Gy, false);
 
 			if (!T)
@@ -2953,6 +3295,14 @@ namespace BotBrain
 			}
 		}
 
+		size_t Last = EIdx;
+
+		if (!bFound && Beside >= 0)
+		{
+			Last = (size_t)Beside;
+			bFound = true;
+		}
+
 		if (!bFound)
 		{
 			// both ends are on the finished map and no chain of steps joins them
@@ -2977,7 +3327,7 @@ namespace BotBrain
 		struct Step { int Gx, Gy, L; float Z; bool bJump; };
 		std::vector<Step> Chain;
 
-		for (int64_t C = (int64_t)EIdx; C != -1; C = Parent[C])
+		for (int64_t C = (int64_t)Last; C != -1; C = Parent[C])
 		{
 			const int L = (int)(C % NavL), Cell = (int)(C / NavL), Gx = MinX + Cell % W, Gy = MinY + Cell / W;
 			auto T = NavGetTile(Gx, Gy, false);
@@ -3135,7 +3485,12 @@ namespace BotBrain
 		if (WorldOffset == -1 || StartOffset == -1 || EndOffset == -1 || ReturnOffset == -1)
 			return false;
 
-		std::vector<uint8_t> Params(ParamsSize + 64, 0);
+		static thread_local std::vector<uint8_t> Params;
+		const size_t NeededSize = (size_t)ParamsSize + 64;
+		if (Params.size() < NeededSize)
+			Params.resize(NeededSize, 0);
+		else
+			std::fill(Params.begin(), Params.begin() + NeededSize, 0);
 		*(UObject**)(Params.data() + WorldOffset) = GetWorld();
 		*(FVector*)(Params.data() + StartOffset) = Start;
 		*(FVector*)(Params.data() + EndOffset) = End;
@@ -3282,6 +3637,37 @@ namespace BotBrain
 
 	// How fast it can swing its aim, degrees a second. Was 45 + 1.6*skill; the user found the aim "a little locked on" (2026-11-09), so it is slower.
 	inline float TurnRate(float Skill) { return 60.0f + Skill * 1.6f; }
+
+	// A person's turn: it speeds up into the turn, eases out of it and does not overshoot (a critically damped spring, the way Unity's SmoothDamp
+	// moves a value). The old fixed-rate step went from standing to 600 deg/s in one tick and stopped dead, which is the "sudden turn" players see.
+	// SmoothTime is roughly how long most of a turn takes; MaxRate caps the speed. Vel carries the turn speed between ticks.
+	inline float SmoothTurn(float Yaw, float& Vel, float Target, float SmoothTime, float MaxRate, float Dt)
+	{
+		if (Dt <= 0.0f)
+			return Yaw;
+
+		SmoothTime = (std::max)(SmoothTime, 0.01f);
+		const float Omega = 2.0f / SmoothTime;
+		const float X = Omega * Dt;
+		const float Decay = 1.0f / (1.0f + X + 0.48f * X * X + 0.235f * X * X * X);
+		const float MaxGap = MaxRate * SmoothTime;
+		const float Gap = (std::max)(-MaxGap, (std::min)(MaxGap, NormalizeAngle(Target - Yaw)));
+		const float Change = -Gap; // where it is now, seen from the target
+		const float Temp = (Vel + Omega * Change) * Dt;
+		Vel = (Vel - Omega * Temp) * Decay;
+		float Moved = Gap + (Change + Temp) * Decay;
+
+		if ((Gap > 0.0f) == (Moved > Gap)) // would overshoot: stop on the target
+		{
+			Moved = Gap;
+			Vel = 0.0f;
+		}
+
+		const float MaxStep = MaxRate * Dt;
+		Moved = (std::max)(-MaxStep, (std::min)(MaxStep, Moved));
+		Vel = (std::max)(-MaxRate, (std::min)(MaxRate, Vel));
+		return NormalizeAngle(Yaw + Moved);
+	}
 	// How quickly the aim closes the remaining gap (per second, exponential). A hand eases onto a target instead of moving at full speed and
 	// stopping dead on it, so a strafing target is always trailed by a few degrees (about angular speed / gain) rather than tracked exactly.
 	inline float AimSettleRate(float Skill) { return 12.0f + Skill * 0.12f; }    // quicker settle so turning to fight/build feels immediate
@@ -3885,6 +4271,15 @@ namespace BotBrain
 		Containers.Free();
 
 		{
+			std::vector<BotRules::SpotXYZ> Spots;
+
+			for (const FVector& Chest : gChests)
+				Spots.push_back({ Chest.X, Chest.Y, Chest.Z });
+
+			gChestBuilding = BotRules::GroupBuildings(Spots);
+		}
+
+		{
 			static int Logged = 0;
 
 			if (++Logged == 3) // the third scan: the far parts of the map are in by then
@@ -3992,6 +4387,53 @@ namespace BotBrain
 		}
 	}
 
+	// The game's own word on what a pickaxe does to a building piece, instead of swinging at anything that looks like a prop (the user, 2026-12-10: "make it so bots
+	// actually check if a prop is harvestable rather than just pickaxing it blindly"). Invulnerable pieces (map walls, some rocks and props, anything the level
+	// marks bIsInvulnerable or not bCanBeDamaged) take no damage at all; pieces with bAllowResourceDrop off or no resource type give no materials when hit.
+	struct BotBoolField { int Offset = -2; uint8_t Mask = 0xFF; };
+
+	inline bool ReadBoolField(UObject* Obj, BotBoolField& Field, const char* Name, bool bDefault)
+	{
+		if (Field.Offset == -2)
+		{
+			Field.Offset = Obj->GetOffset(Name, false);
+
+			if (Field.Offset != -1)
+			{
+				auto Prop = Obj->GetProperty(Name, false);
+				Field.Mask = Prop ? GetFieldMask(Prop) : 0xFF;
+			}
+		}
+
+		return Field.Offset < 0 ? bDefault : Obj->ReadBitfieldValue(Field.Offset, Field.Mask);
+	}
+
+	// a pickaxe does damage to it
+	inline bool PickaxeCanDamage(AActor* Actor)
+	{
+		static BotBoolField Invulnerable, CanBeDamaged;
+
+		if (!IsLiveBuilding(Actor))
+			return false;
+
+		if (BotOff(16))
+			return true;
+
+		return !ReadBoolField(Actor, Invulnerable, "bIsInvulnerable", false) && ReadBoolField(Actor, CanBeDamaged, "bCanBeDamaged", true);
+	}
+
+	// ...and hitting it gives materials
+	inline bool GivesMaterials(ABuildingSMActor* Actor)
+	{
+		static BotBoolField AllowDrop;
+		if (BotOff(16))
+			return true;
+
+		return PickaxeCanDamage(Actor) && Actor->GetResourceType() != EFortResourceType::None && ReadBoolField(Actor, AllowDrop, "bAllowResourceDrop", true);
+	}
+
+	inline int gPropsNotHarvestable = 0;   // wooden props the last world scan left out because the game says a pickaxe gets nothing from them
+
 	// Walks every building actor of the map a slice per tick (a full pass would stall the server): wooden props and doors are kept.
 	inline void StepWorldScan(float Now)
 	{
@@ -4045,7 +4487,12 @@ namespace BotBrain
 
 			// not a truck or a house: nothing a pickaxe is going to take apart
 			if (Actor->GetResourceType() == EFortResourceType::Wood && !Actor->IsDestroyed() && Actor->GetMaxHealth() <= 1500.0f && !Contains(Lower(Actor->GetName()), "car_") && !Contains(Lower(Actor->GetName()), "truck") && !Contains(Lower(Actor->GetName()), "bus") && !Contains(Lower(Actor->GetName()), "vehicle") && !Contains(Lower(Actor->GetName()), "chest"))
-				gNewHarvestables.push_back({ Actor, Actor->GetActorLocation() });
+			{
+				if (GivesMaterials(Actor))
+					gNewHarvestables.push_back({ Actor, Actor->GetActorLocation() });
+				else
+					++gPropsNotHarvestable;
+			}
 		}
 
 		if (gWorldIndex >= gWorldQueue.size())
@@ -4054,8 +4501,11 @@ namespace BotBrain
 			gDoors.swap(gNewDoors);
 			gWorldQueue.clear();
 			gWorldScanning = false;
-			gNextWorldScan = Now + 240.0f;
-			LOG_INFO(LogBots, "BotWorld: {} harvestable wooden props and {} doors known", gHarvestables.size(), gDoors.size());
+			// A scan that ran while the map was still streaming in (iter31: 6800-8000 building actors and ~2300 props seen, against ~24500 and ~10000 once
+			// loaded) left the bots short of props to farm for four minutes. While the map looks part-loaded, look again in 30 s.
+			gNextWorldScan = Now + (gHarvestables.size() < 15000 ? 30.0f : 240.0f);
+			LOG_INFO(LogBots, "BotWorld: {} harvestable wooden props and {} doors known ({} wooden props left out: invulnerable, or no materials from them)", gHarvestables.size(), gDoors.size(), gPropsNotHarvestable);
+			gPropsNotHarvestable = 0;
 		}
 	}
 
@@ -4635,6 +5085,9 @@ namespace BotBrain
 	inline std::vector<float> gTelAirSecs, gTelFirstGun;
 	inline int gTelVehWalks = 0, gTelVehBoards = 0, gTelVehAbandons = 0;
 	inline double gTelVehSecs = 0.0, gTelVehDist = 0.0;
+	inline std::vector<float> gTelWalkTurn;   // facing turn rate (deg/s) between 0.25 s samples outside a fight, on the ground and moving
+	inline int64_t gTelWalkSharp = 0;          // ... of which faster than 300 deg/s (75 degrees in a quarter second): the "sudden turns"
+	inline double gTelWalkSeconds = 0.0;       // time those samples cover
 	inline std::vector<float> gTelAimErr[3], gTelTurnRate;   // facing error against the bearing to a visible enemy in a fight (under 500u / 500-1000u / 1000-2500u), and turn rate (deg/s)
 	inline std::map<std::string, std::pair<int, int>> gTelFarmByProp; // prop type -> (goals that gained wood, goals that reached it and gained none)
 	struct FarmCut { int N = 0, Reached = 0; double Secs = 0.0; };
@@ -4969,7 +5422,29 @@ namespace BotBrain
 
 		T.NextSample = Now + 0.25f;
 		const FVector Pos = Pawn->GetActorLocation();
-		T.Ring.push_back({ Now, Pos.X, Pos.Y, GetActorYaw(Pawn) });
+		const float SampleYaw = GetActorYaw(Pawn);
+
+		// how sharply it turns while walking about (not in a fight, not standing still)
+		if (!T.Ring.empty() && Brain.State != EBotBrainState::Engage && Brain.State != EBotBrainState::Retreat)
+		{
+			const auto& Last = T.Ring.back();
+			const float Dt = Now - Last.T;
+			const float Moved = std::sqrt((Pos.X - Last.X) * (Pos.X - Last.X) + (Pos.Y - Last.Y) * (Pos.Y - Last.Y));
+
+			if (Dt > 0.15f && Dt < 0.4f && Moved > 40.0f)
+			{
+				const float Rate = std::fabs(NormalizeAngle(SampleYaw - Last.Yaw)) / Dt;
+				gTelWalkSeconds += Dt;
+
+				if (gTelWalkTurn.size() < 200000)
+					gTelWalkTurn.push_back(Rate);
+
+				if (Rate > 300.0f)
+					++gTelWalkSharp;
+			}
+		}
+
+		T.Ring.push_back({ Now, Pos.X, Pos.Y, SampleYaw });
 
 		while (!T.Ring.empty() && Now - T.Ring.front().T > 8.0f)
 			T.Ring.pop_front();
@@ -5258,6 +5733,15 @@ namespace BotBrain
 			LOG_INFO(LogBots, "TM sum aimtrack{}", Line);
 		}
 
+		if (!gTelWalkTurn.empty())
+		{
+			std::vector<float> V = gTelWalkTurn;
+			std::sort(V.begin(), V.end());
+			auto Q = [&V](float P) { return V[(size_t)(P * (V.size() - 1) + 0.5f)]; };
+			LOG_INFO(LogBots, "TM sum walkturn n={} median={:.0f} p90={:.0f} p99={:.0f} sharp={} sharp_per_min={:.2f}", V.size(), Q(0.5f), Q(0.9f), Q(0.99f),
+				gTelWalkSharp, gTelWalkSeconds > 0.0 ? 60.0 * gTelWalkSharp / gTelWalkSeconds : -1.0);
+		}
+
 		if (!gTelFarmCuts.empty())
 		{
 			std::vector<std::pair<std::string, FarmCut>> Cuts(gTelFarmCuts.begin(), gTelFarmCuts.end());
@@ -5338,7 +5822,11 @@ namespace BotBrain
 		// loot (2461 floor-loot spots left unspawned, 1-15 guns on the floor at any time, 70% of deaths unarmed). The guard inside makes this a no-op after the first call
 		// per listen, whoever gets there first (a real player joining, or this).
 		if (GameMode && Now > 3.0f)
+		{
+			HitchTimer Timer("world setup (loot, vending machines)");
 			AFortGameModeAthena::SetupWorldOnce(GameMode);
+		}
+
 
 		// and the floor-loot spots of the town sublevels that stream in after it (every 15 s for the first five minutes; a pass with nothing new costs one actor query)
 		{
@@ -5347,6 +5835,7 @@ namespace BotBrain
 			if (GameMode && Now >= NextLateLoot && Now < 300.0f)
 			{
 				NextLateLoot = Now + 15.0f;
+				HitchTimer Timer("late floor loot");
 				AFortGameModeAthena::SpawnLateFloorLoot(GameMode);
 			}
 		}
@@ -5355,7 +5844,11 @@ namespace BotBrain
 		TelLogSummary(Now);
 		ScanProjectiles(Now);
 
-		StepWorldScan(Now);
+		{
+			HitchTimer Timer("world scan slice");
+			StepWorldScan(Now);
+		}
+
 		ProcessShotChecks(Now);
 
 		{
@@ -5374,6 +5867,7 @@ namespace BotBrain
 		if (gNextChestScan <= Now)
 		{
 			gNextChestScan = Now + 20.0f;
+			HitchTimer Timer("container scan");
 			ScanContainers();
 		}
 
@@ -5510,6 +6004,7 @@ namespace BotBrain
 						Aim = Pawn->GetActorRotation();
 
 					Info.AimYaw = Aim.Yaw;
+					Info.AimPitch = Aim.Pitch > 180.0f ? Aim.Pitch - 360.0f : Aim.Pitch;
 					Info.bAimKnown = true;
 				}
 
@@ -5518,20 +6013,24 @@ namespace BotBrain
 					const auto& HeldInfo = GetItemInfo((UObject*)HeldWeapon->GetWeaponData());
 					Info.WeaponScore = HeldInfo.Kind == EBotItemKind::Gun ? HeldInfo.Score : 0;
 
-					// a real player's shots make a noise the bots can hear (the bots' own shots are announced where they are fired)
+					// a real player's shots make a noise the bots can hear (the bots' own shots are announced where they are fired).
+					// Key by (Pawn, HeldWeapon) so swapping from an AR (30) to a shotgun (5) does not emit a phantom gunshot.
 					if (!Info.bIsBot && HeldInfo.Kind == EBotItemKind::Gun)
 					{
-						static std::unordered_map<void*, int> LastAmmo;
+						static std::unordered_map<void*, std::pair<void*, int>> LastAmmo;
 						const int Ammo = HeldWeapon->GetAmmoCount();
 						auto Previous = LastAmmo.find(Pawn);
 
-						if (Previous != LastAmmo.end() && Ammo < Previous->second)
+						if (Previous != LastAmmo.end() && Previous->second.first == (void*)HeldWeapon && Ammo < Previous->second.second)
 						{
-							AddSoundNow(Info.Pos, GunHearingRange(HeldInfo), Pawn, Info.Team);
-							gHumanShotTime[Pawn] = UGameplayStatics::GetTimeSeconds(GetWorld());
+							AddSoundNow(Info.Pos, GunHearingRange(HeldInfo), Pawn, Info.Team, true);
+							gHumanShotTime[Pawn] = Now;
+
+							if (Info.bAimKnown)
+								NoteHumanShot(Pawn, FVector{ Info.Pos.X, Info.Pos.Y, Info.Pos.Z + 60.0f }, Info.AimYaw, Info.AimPitch, Info.Team, Now);
 						}
 
-						LastAmmo[Pawn] = Ammo;
+						LastAmmo[Pawn] = { (void*)HeldWeapon, Ammo };
 					}
 				}
 
@@ -5578,7 +6077,10 @@ namespace BotBrain
 								if (LocOffset != -1)
 									At = Pawn->Get<FVector>(LocOffset);
 
-								AddSoundNow(At, 3500.0f, Pawn, Info.Team);
+								AddSoundNow(At, 3500.0f, Pawn, Info.Team, true);
+
+								if (Info.bAimKnown)
+									NoteHumanShot(Pawn, FVector{ Info.Pos.X, Info.Pos.Y, Info.Pos.Z + 60.0f }, Info.AimYaw, Info.AimPitch, Info.Team, Now);
 							}
 						}
 					}
@@ -5625,8 +6127,9 @@ namespace BotBrain
 				auto Def = Entry ? (UObject*)Entry->GetItemDefinition() : nullptr;
 				const auto& Info = GetItemInfo(Def);
 
-				if (Info.Kind != EBotItemKind::Gun && Info.Kind != EBotItemKind::Heal)
-					continue; // ammo and materials are collected by walking over them (Reboot's overlap hook)
+				// ammo and materials are also collected by walking over them (Reboot's overlap hook), but only by chance: they are goals now too
+				if (Info.Kind != EBotItemKind::Gun && Info.Kind != EBotItemKind::Heal && Info.Kind != EBotItemKind::Ammo && Info.Kind != EBotItemKind::Material && Info.Kind != EBotItemKind::Trap && Info.Kind != EBotItemKind::Launcher)
+					continue;
 
 				BotPickupInfo PickupInfo;
 				PickupInfo.Pickup = Pickup;
@@ -5739,10 +6242,75 @@ namespace BotBrain
 		if (Hit == (UObject*)Target || ((AActor*)Hit)->GetOwner() == Target)
 			return true;
 
-		return Dist2D(Point, At) < 250.0f && Contains(Lower(Hit->GetName()), "vehicle");
+		return Dist2D(Point, At) < 250.0f && std::fabs(Point.Z - At.Z) < 200.0f && Contains(Lower(Hit->GetName()), "vehicle");
+	}
+
+	// How much of the target a ray gets to: 1 with a clear line, and through a player-built piece a share. A real player sees through the cracks of damaged
+	// walls, between the treads of stairs, and often through a full-health wall (the user, 2026-12-11: "walls and other player buildings when damaged have a
+	// see-through effect on certain parts, and are often peekable even when at full strength"); the collision of those pieces is solid, so a plain ray never
+	// got through, and bots lost players hiding in stairs that they could be seen in. Stairs 0.45, other pieces 0.2, plus up to 0.45 as they are damaged.
+	inline float SightWeight(AFortPlayerPawnAthena* Pawn, AActor* Weapon, const FVector& From, AActor* Target, const FVector& At, bool bThroughPieces)
+	{
+		UObject* Hit = nullptr;
+		FVector Point{};
+
+		if (!TraceBlocked(Pawn, Weapon, From, At, nullptr, nullptr, &Hit, &Point))
+			return 1.0f;
+
+		if (!Hit)
+			return 0.0f;
+
+		if (Hit == (UObject*)Target || ((AActor*)Hit)->GetOwner() == Target)
+			return 1.0f;
+
+		auto Blocker = (AActor*)Hit;
+		const std::string Name = Blocker->GetName();
+
+		if (bThroughPieces && Name.rfind("PBWA_", 0) == 0 && IsLiveBuilding(Blocker))
+		{
+			const float Max = (std::max)(((ABuildingSMActor*)Blocker)->GetMaxHealth(), 1.0f);
+			const float Damage = (std::max)(0.0f, (std::min)(1.0f, 1.0f - ((ABuildingSMActor*)Blocker)->GetHealth() / Max));
+			return (Contains(Lower(Name), "stair") ? 0.45f : 0.2f) + 0.45f * Damage;
+		}
+
+		return Dist2D(Point, At) < 250.0f && std::fabs(Point.Z - At.Z) < 200.0f && Contains(Lower(Name), "vehicle") ? 1.0f : 0.0f;
+	}
+
+	// A spot that really hides it: the enemy sees from the eyes AND from the camera behind and above the shoulder, at the head and the body. The old test was one
+	// ray from the eye to the head, so a spot behind a ramp's edge or under stairs "hid" the bot from a ray the player's own screen did not follow.
+	inline bool CoverHolds(const FVector& EnemyEye, const FVector& EnemyPos, const FVector& Spot)
+	{
+		const float Dx = EnemyPos.X - Spot.X, Dy = EnemyPos.Y - Spot.Y;
+		const float Dl = (std::max)(std::sqrt(Dx * Dx + Dy * Dy), 1.0f);
+		// (Dx, Dy) points from Spot to Enemy (-Forward); Fortnite's right shoulder is (+Dy/Dl, -Dx/Dl).
+		const FVector Camera{ EnemyPos.X + Dx / Dl * gBotCamBack + Dy / Dl * gBotCamRight, EnemyPos.Y + Dy / Dl * gBotCamBack - Dx / Dl * gBotCamRight, EnemyPos.Z + gBotCamUp };
+
+		for (const FVector& From : { EnemyEye, Camera })
+		{
+			for (float Up : { 80.0f, 10.0f })
+			{
+				UObject* Hit = nullptr;
+
+				if (!TraceBlocked(gNavTracePawn ? gNavTracePawn : nullptr, nullptr, From, FVector{ Spot.X, Spot.Y, Spot.Z + Up }, nullptr, nullptr, &Hit))
+					return false;
+
+				// a player-built stair is see-through between its treads and a damaged piece has holes: neither is cover (SightWeight)
+				if (Hit && ((AActor*)Hit)->GetName().rfind("PBWA_", 0) == 0 && IsLiveBuilding((AActor*)Hit))
+				{
+					const float Max = (std::max)(((ABuildingSMActor*)Hit)->GetMaxHealth(), 1.0f);
+
+					if (Contains(Lower(((AActor*)Hit)->GetName()), "stair") || ((ABuildingSMActor*)Hit)->GetHealth() < 0.7f * Max)
+						return false;
+				}
+			}
+		}
+
+		return true;
 	}
 
 	// Own-shot occlusion (from Syndicate's ShotObstacle): a wall this bot just built can be between its
+	inline bool IsPieceKind(UClass* Class, int Kind);
+
 	// muzzle and the enemy. Firing through it wastes ammo and gives the enemy free info, so hold fire
 	// until the window edit opens a lane. The pure segment test is the cheap prefilter; the engine trace
 	// below it is only needed when a piece is actually near the line.
@@ -5751,14 +6319,32 @@ namespace BotBrain
 		if (Brain.BuiltPieces.empty() || !Obs.bHasEnemy)
 			return false;
 
+		const double Dx = Obs.EnemyPos.X - Obs.Pos.X, Dy = Obs.EnemyPos.Y - Obs.Pos.Y;
+		const double Len2 = Dx * Dx + Dy * Dy;
+
 		for (auto* Piece : Brain.BuiltPieces)
 		{
 			if (!Piece || !IsLiveBuilding((AActor*)Piece))
 				continue;
 
+			// Only walls block our horizontal firing line (ignore floors/ramps/roofs we are standing on),
+			// and do not block shots through our own open window edit.
+			if (!IsPieceKind(Piece->ClassPrivate, 0 /*PieceWall*/))
+				continue;
+			if (Brain.bWindowOpen && Piece == (AActor*)Brain.HideWall)
+				continue;
+
 			const FVector At = Piece->GetActorLocation();
 
-			if (std::fabs(At.Z - Obs.Pos.Z) < 300.0f
+			// Ignore walls behind the bot (T <= 0.05 along the segment toward the enemy).
+			if (Len2 > 1e-6)
+			{
+				const double T = ((At.X - Obs.Pos.X) * Dx + (At.Y - Obs.Pos.Y) * Dy) / Len2;
+				if (T <= 0.05 || T >= 0.98)
+					continue;
+			}
+
+			if (std::fabs(At.Z - Obs.Pos.Z) < 260.0f
 				&& BotRules::SegmentNearPoint(Obs.Pos.X, Obs.Pos.Y, Obs.EnemyPos.X, Obs.EnemyPos.Y, At.X, At.Y, 220.0))
 				return true;
 		}
@@ -5774,8 +6360,22 @@ namespace BotBrain
 		if (!Blocker || !Blocker->IsA(BuildingClass))
 			return false;
 
+		// the game says no pickaxe gets through it: go round it instead of swinging at it
+		if (!PickaxeCanDamage((AActor*)Blocker))
+			return false;
+
+		// a chest or an ammo box in the way is something to open, not to smash (the user's match of 2026-12-11: bots broke Tiered_Chest actors when "stuck")
+		{
+			const std::string Name = Lower(Blocker->GetName());
+
+			if (Contains(Name, "chest") || Contains(Name, "ammobox") || Contains(Name, "ammo_box") || Contains(Name, "supplydrop") || Contains(Name, "llama"))
+				return false;
+		}
+
 		const bool bPlayerBuilt = Blocker->GetName().rfind("PBWA_", 0) == 0;
-		const bool bTough = !bPlayerBuilt && (((ABuildingSMActor*)Blocker)->GetMaxHealth() > 1500.0f || ((ABuildingSMActor*)Blocker)->GetHealth() > 450.0f || Contains(Lower(Blocker->GetName()), "bus"));
+		// 650, not 450: walls, glass, big trees and the dump truck are 600 health, so every one of them counted as unbreakable and a bot pressed into it went round or stayed
+		// stuck (the user's match of 2026-12-10: 53 BrickSimple walls, 41 ruins, 39 factory walls, 29 shop windows "breakable=false"). A pickaxe takes them down in a few seconds.
+		const bool bTough = !bPlayerBuilt && (((ABuildingSMActor*)Blocker)->GetMaxHealth() > 1500.0f || ((ABuildingSMActor*)Blocker)->GetHealth() > (BotOff(4) ? 450.0f : 650.0f) || Contains(Lower(Blocker->GetName()), "bus"));
 
 		return !bTough && std::find(Brain.SkipHarvest.begin(), Brain.SkipHarvest.end(), (void*)Blocker) == Brain.SkipHarvest.end();
 	}
@@ -5872,9 +6472,15 @@ namespace BotBrain
 			return Obs;
 		}
 
-		if (Obs.MovementMode != 1)
+		// Do not blind bots on normal jumps/hops/step-offs (MovementMode == 3) while on foot/in combat:
+		// keep reading health, inventory, enemies, sounds, and pickups, and only skip ground-only probes/routing.
+		const bool bAirborneGroundState = Obs.MovementMode == 3
+			&& (Brain.State == EBotBrainState::Ground || Brain.State == EBotBrainState::Engage
+				|| Brain.State == EBotBrainState::Retreat || Brain.State == EBotBrainState::Heal);
+
+		if (Obs.MovementMode != 1 && !bAirborneGroundState)
 		{
-			// Not walking (falling, swimming, skydiving): no enemy is read at all. Log it when a human is close, so a blind bot is visible in the log.
+			// Not walking (swimming, skydiving, etc.): no enemy is read at all. Log it when a human is close, so a blind bot is visible in the log.
 			if (Obs.Now >= Brain.NoticeLogAt)
 			{
 				for (auto& Other : gPawns)
@@ -5928,6 +6534,38 @@ namespace BotBrain
 				if (Info.bMetal)
 					Obs.MetalCount += Entry->GetCount();
 
+				if (Info.bWood || Info.bStone || Info.bMetal)
+					Obs.BuildMats += Entry->GetCount();
+
+				if (Info.Kind == EBotItemKind::Launcher)
+				{
+					Obs.LauncherDef = (UObject*)Entry->GetItemDefinition();
+					Obs.LauncherGuid = Entry->GetItemGuid();
+					Obs.Rockets += (std::max)(0, Entry->GetLoadedAmmo());
+				}
+
+				if (Info.Kind == EBotItemKind::Ammo)
+				{
+					static auto RocketAmmo = FindObject(L"/Game/Athena/Items/Ammo/AmmoDataRockets.AmmoDataRockets");
+
+					if (RocketAmmo && (UObject*)Entry->GetItemDefinition() == RocketAmmo)
+						Obs.Rockets += Entry->GetCount();
+				}
+
+				if (Info.Kind == EBotItemKind::Trap && Entry->GetCount() > 0)
+				{
+					Obs.TrapCount += Entry->GetCount();
+					Obs.TrapDef = (UObject*)Entry->GetItemDefinition();
+					Obs.TrapGuid = Entry->GetItemGuid();
+					const int Role = TrapRoleOf(Obs.TrapDef);
+
+					if (Role > 0)
+					{
+						Obs.TrapByRole[Role] = Obs.TrapDef;
+						Obs.TrapGuidByRole[Role] = Obs.TrapGuid;
+					}
+				}
+
 				if (Info.Kind == EBotItemKind::Heal)
 				{
 					Obs.HealCount += Entry->GetCount();
@@ -5958,6 +6596,8 @@ namespace BotBrain
 				if (Info.Kind != EBotItemKind::Gun)
 					continue;
 
+				(Info.bShotgun ? Obs.Guns.Shotgun : (Info.bSniper ? Obs.Guns.Sniper : (Info.Range >= 3000.0f ? Obs.Guns.Rifle : Obs.Guns.Spray))) = true;
+
 				const int Score = Info.Score + (Entry->GetLoadedAmmo() > 0 ? 25 : 0);
 
 				if (!Obs.bHasGun || Score > Obs.BestGunScore)
@@ -5984,6 +6624,19 @@ namespace BotBrain
 					Obs.BestLongGunDef = (UObject*)Entry->GetItemDefinition();
 					Obs.BestLongGunGuid = Entry->GetItemGuid();
 				}
+
+				// the follow-up gun after a shotgun hit: the most damage a second at close-mid range from anything that sprays (no shotgun, no sniper)
+				if (!Info.bShotgun && !Info.bSniper)
+				{
+					const float Dps = WeaponDamageAt(Info, 600.0f) / (std::max)(Info.Interval, 0.05f);
+
+					if (Dps > Obs.BestSprayDps)
+					{
+						Obs.BestSprayDps = Dps;
+						Obs.BestSprayGunDef = (UObject*)Entry->GetItemDefinition();
+						Obs.BestSprayGunGuid = Entry->GetItemGuid();
+					}
+				}
 			}
 
 			Obs.FreeSlots = 5 - PrimarySlotsUsed;
@@ -6005,24 +6658,16 @@ namespace BotBrain
 				Obs.HeldInterval = HeldInfo.Interval;
 				Obs.bHeldShotgun = HeldInfo.bShotgun;
 				Obs.bHeldSniper = HeldInfo.bSniper;
-				// "best" depends on the fight's range: a pump beats an AR up close, an AR/sniper beats a pump across the street
-				UObject* Wanted = Obs.BestGunDef;
-
-				if (Obs.bHasEnemy)
-				{
-					const float D = Obs.EnemyDist;
-					Wanted = D < 900.0f ? (Obs.BestCloseGunDef ? Obs.BestCloseGunDef : Obs.BestGunDef)
-						: (Obs.BestLongGunDef ? Obs.BestLongGunDef : Obs.BestGunDef);
-				}
-
-				Obs.bHoldingBestGun = HeldDef == Wanted;
+				Obs.bHoldingBestGun = HeldDef == Obs.BestGunDef; // refined after enemy perception once Obs.bHasEnemy/EnemyDist are known
 			}
 		}
 
 		Mark(1);
 
-		// route from the navigation system, when a decision asked for one (a few times a second at most)
-		if (Brain.bNavWanted && (gNavState != -1 || !gNavTiles.empty()) && Now >= Brain.NavQueryAt)
+		// route from the navigation system, when a decision asked for one (a few times a second at most).
+		// Do not re-query and flip between Recast mesh and Grid routes while we still have an active, unblocked path.
+		const bool bHasActiveRoute = !Brain.NavPath.empty() && Brain.NavIndex < Brain.NavPath.size() && Brain.BlockedEvents == 0;
+		if (Obs.MovementMode == 1 && Brain.bNavWanted && !bHasActiveRoute && (gNavState != -1 || !gNavTiles.empty()) && Now >= Brain.NavQueryAt)
 		{
 			Brain.NavQueryAt = Now + 1.5f;
 			std::vector<FVector> Points;
@@ -6190,7 +6835,7 @@ namespace BotBrain
 
 		Mark(8);
 
-		if (bHeading)
+		if (bHeading && Obs.MovementMode == 1)
 		{
 			AActor* IgnoreExtra = HeldWeapon;
 			std::string HitName;
@@ -6361,7 +7006,7 @@ namespace BotBrain
 						float Ax = 0.0f, Ay = 0.0f;
 						const float Alternative = DropAt(Angle, Ax, Ay);
 
-						if (Alternative < 600.0f || GuessFallDamage(Brain, Alternative, Ax, Ay) < Obs.Health * 0.95f)
+						if (Alternative < 600.0f || GuessFallDamage(Brain, Alternative, Ax, Ay) < Obs.Health * 0.95f * Relax)
 						{
 							Obs.bHasDeflection = true;
 							Obs.DeflectionAngle = Angle;
@@ -6380,7 +7025,7 @@ namespace BotBrain
 		Mark(3);
 
 		// cornered: look all the way round for a direction that is actually open
-		if (Brain.bWantEscape)
+		if (Brain.bWantEscape && Obs.MovementMode == 1)
 		{
 			Brain.bWantEscape = false;
 
@@ -6435,6 +7080,68 @@ namespace BotBrain
 			struct Candidate { const BotPawnInfo* Info; float Distance; float Cost; FVector Pos; bool bAttacker; };
 			std::vector<Candidate> Candidates;
 
+			// a real player's shot that passed close by counts as an attack: it is who the bot looks at first (NoteAttacker), and it provokes it like a hit
+			if (!gBotWatch)
+			{
+				for (auto& Shot : gHumanShots)
+				{
+					if (Shot.Time <= Brain.ShotAtSeen || Shot.Pawn == (void*)Pawn || Shot.Team == SelfTeam)
+						continue;
+
+					const FVector V{ Obs.Pos.X - Shot.From.X, Obs.Pos.Y - Shot.From.Y, Obs.Pos.Z - Shot.From.Z };
+					const float Along = V.X * Shot.Dir.X + V.Y * Shot.Dir.Y + V.Z * Shot.Dir.Z;
+
+					if (Along < 100.0f || Along > 15000.0f)
+						continue;
+
+					const float Px = V.X - Shot.Dir.X * Along, Py = V.Y - Shot.Dir.Y * Along, Pz = V.Z - Shot.Dir.Z * Along;
+					const float Miss = std::sqrt(Px * Px + Py * Py + Pz * Pz);
+
+					// close enough to hear it crack past: two body widths, wider far away (spread). (220 + 3%: the user, 2026-12-11, "it doesn't react to missed shots
+					// as well as it should".) A shot that went by further out but within earshot does not provoke it, but the bot is alert from then on and looks
+					// the way it came from, as a player does.
+					if (Miss > 380.0f + Along * 0.05f)
+					{
+						if (Miss <= 900.0f + Along * 0.10f && Along < 7000.0f)
+						{
+							Brain.AlertUntil = (std::max)(Brain.AlertUntil, Obs.Now + 8.0f);
+							Brain.AttnYaw = std::atan2(Shot.From.Y - Obs.Pos.Y, Shot.From.X - Obs.Pos.X) * RadToDeg;
+							Brain.AttnUntil = Obs.Now + 0.9f;
+
+							static int Passed = 0;
+
+							if (++Passed <= 25)
+								LOG_INFO(LogBots, "BotAware {} heard a real player's shot go by ({:.0f}u away, {:.0f}u off): alert, looks that way", Pawn->GetName(), Along, Miss);
+						}
+
+						continue;
+					}
+
+					Brain.AlertUntil = (std::max)(Brain.AlertUntil, Obs.Now + 10.0f);
+					Brain.ShotAtAt = Obs.Now;
+					Brain.ShotAtFrom = Shot.From;
+
+					// Do not let a distant third-party miss overwrite our active close-range duel target.
+					const bool bBusyCloseDuel = Brain.State == EBotBrainState::Engage && Brain.AimTarget
+						&& Obs.Now - Brain.AimTargetTime < 2.0f && Along > 3500.0f && Brain.TargetDist < Along * 0.6f;
+
+					if (!bBusyCloseDuel)
+					{
+						gThreatPos[Pawn] = Shot.From;
+						gThreatTime[Pawn] = Obs.Now;
+						gThreatPawn[Pawn] = Shot.Pawn;
+					}
+
+					static int Logged = 0;
+
+					if (++Logged <= 40)
+						LOG_INFO(LogBots, "BotAware {} was shot at by a real player ({:.0f}u away, missed by {:.0f}u)", Pawn->GetName(), Along, Miss);
+				}
+
+				for (auto& Shot : gHumanShots)
+					Brain.ShotAtSeen = (std::max)(Brain.ShotAtSeen, Shot.Time);
+			}
+
 			// whoever hurt it in the last few seconds: looked at first, however many others are closer
 			void* Attacker = nullptr;
 			{
@@ -6447,7 +7154,7 @@ namespace BotBrain
 
 			for (auto& Other : gPawns)
 			{
-				if (Other.Pawn == Pawn || Other.Team == SelfTeam || (Other.bIsBot && !bBotsFightBots))
+				if (Other.Pawn == Pawn || Other.Team == SelfTeam || (Other.bIsBot && !bBotsFightBots) || (gBotWatch && !Other.bIsBot))
 				{
 					// a close human dropped here is dropped for good: log why (same team index, or bots not fighting bots)
 					if (!Other.bIsBot && Other.Pawn != Pawn && Dist2D(Obs.Pos, Other.Pos) < 500.0f && Obs.Now >= Brain.NoticeLogAt)
@@ -6469,7 +7176,7 @@ namespace BotBrain
 				if (Distance < DisengageRange)
 				{
 					const bool bAttacker = (void*)Other.Pawn == Attacker;
-					const float Cost = Distance * (Other.bIsBot ? 1.0f : 0.7f) * ((void*)Other.Pawn == (void*)Brain.AimTarget ? 0.6f : 1.0f) * (bAttacker ? 0.1f : 1.0f);
+					const float Cost = Distance * (Other.bIsBot ? 1.0f : 0.7f) * ((void*)Other.Pawn == (void*)Brain.AimTarget ? 0.4f : 1.0f) * (bAttacker ? 0.1f : 1.0f);
 					Candidates.push_back({ &Other, Distance, Cost + (Other.bDowned ? 100000.0f : 0.0f), Other.Pos, bAttacker });
 				}
 			}
@@ -6526,6 +7233,8 @@ namespace BotBrain
 
 			for (auto& Sound : gSounds)
 			{
+				if (gBotWatch && Sound.bHuman)
+					continue;
 				if (Sound.Source != (void*)Pawn && Obs.Now - Sound.Time < 4.0f && Dist2D(Sound.Pos, Obs.Pos) < (std::min)(Sound.Radius, 4000.0f))
 				{
 					bShotsNear = true;
@@ -6533,16 +7242,26 @@ namespace BotBrain
 				}
 			}
 
+			// Roll periodic look-around scan and prune stale AwareOf entries ONCE per Observe
+			// (instead of inside the Candidates loop).
+			if (Obs.Now >= Brain.NextScan)
+			{
+				Brain.ScanUntil = Obs.Now + 0.6f;
+				Brain.bScanBack = RandRange(0.0f, 1.0f) < 0.25f; // now and then it looks right round behind as well
+				Brain.NextScan = Obs.Now + RandRange(1.2f, 2.5f);
+			}
+			std::erase_if(Brain.AwareOf, [&](const BotBrainState::FAwareOf& A) { return Obs.Now - A.Updated > 10.0f; });
+
 			float ChosenScore = 1e30f;
 
 			for (auto& C : Candidates)
 			{
-				if (Looked >= 6)
+				if (Looked >= (BotOff(128) ? 6 : 8)) // a full Tilted has more than six people about
 				{
 					if (!C.Info->bIsBot && C.Distance < 500.0f && Obs.Now >= Brain.NoticeLogAt)
 					{
 						Brain.NoticeLogAt = Obs.Now + 3.0f;
-						LOG_INFO(LogBots, "BotSee {} ignores a human {:.0f}u away: not among the 6 looked at", Pawn->GetName(), C.Distance);
+						LOG_INFO(LogBots, "BotSee {} ignores a human {:.0f}u away: not among those looked at", Pawn->GetName(), C.Distance);
 					}
 
 					break;
@@ -6565,23 +7284,47 @@ namespace BotBrain
 
 				// How much of the target can be seen: head, body and (close up) feet. The line goes all the way to the body. (It used to stop
 				// 120 units short, so anybody pressed against the far side of a wall or a rock was seen right through it.)
-				int Seen = 0, Tried = 0;
+				// Seeing through the gaps of player-built pieces and from the eyes / above is for people and for whoever the bot is already aiming at. For anybody
+				// else it started fights with bots behind walls and dropped them at once (iter43: 224 -> 1070 fights a match, 91% of them without a shot).
+				const bool bThrough = !C.Info->bIsBot; // (also for the bot it is aiming at: iter44b, a bot behind a player-built wall flipped Engage <-> Ground every tick for seconds)
+				float Seen = 0.0f;
+				int Tried = 0;
 				const float Heights[3] = { 75.0f, 5.0f, -65.0f };
 
 				for (int h = 0; h < (C.Distance > 2800.0f ? 2 : 3); ++h)
 				{
 					++Tried;
-
-					if (SightClear(Pawn, HeldWeapon, CamPos, OtherPawn, FVector{ C.Pos.X, C.Pos.Y, C.Pos.Z + Heights[h] }))
-						++Seen;
+					Seen += SightWeight(Pawn, HeldWeapon, CamPos, OtherPawn, FVector{ C.Pos.X, C.Pos.Y, C.Pos.Z + Heights[h] }, bThrough);
 				}
 
-				float Visible = Tried > 0 ? (float)Seen / (float)Tried : 0.0f;
+				float Visible = Tried > 0 ? Seen / (float)Tried : 0.0f;
+
+				// A player leans, swings the camera round and looks over cover; the one shoulder camera was all the bot had. When it cannot see the target from
+				// there, the eyes and a view from higher up count as well (the user, 2026-12-11: a bot lost a player who was easy to see in the stairs the player
+				// had built). Only for people (and for whoever it is fighting), and up to 3000u, to keep the trace count down.
+				if (Visible < 1.0f && C.Distance < 3000.0f && bThrough)
+				{
+					const FVector Eyes{ Obs.Pos.X, Obs.Pos.Y, Obs.Pos.Z + 60.0f };
+					const FVector Above{ CamPos.X, CamPos.Y, CamPos.Z + 110.0f };
+
+					for (const FVector& Origin : { Eyes, Above })
+					{
+						float More = 0.0f;
+
+						for (float H : { 75.0f, 5.0f })
+							More += SightWeight(Pawn, HeldWeapon, Origin, OtherPawn, FVector{ C.Pos.X, C.Pos.Y, C.Pos.Z + H }, true);
+
+						Visible = (std::max)(Visible, 0.9f * More / 2.0f);
+
+						if (Visible >= 0.9f)
+							break;
+					}
+				}
 
 				// Close up, a person does not look through a camera two metres behind their own head. A player a few metres away is seen from
 				// the eyes as well: the shoulder camera line is the one that gets cut off by a wall or a rock behind the bot, and then the bot
 				// walked past somebody standing right next to it. The eye line goes through the same sight test, so nothing behind a wall counts.
-				constexpr float CloseSenseRange = 450.0f;
+				constexpr float CloseSenseRange = 650.0f;
 				bool bCloseSeen = false;
 
 				if (C.Distance < CloseSenseRange && Visible < 1.0f)
@@ -6590,56 +7333,67 @@ namespace BotBrain
 					bCloseSeen = SightClear(Pawn, HeldWeapon, Eye, OtherPawn, FVector{ C.Pos.X, C.Pos.Y, C.Pos.Z + 40.0f });
 
 					if (bCloseSeen)
-						Visible = (std::max)(Visible, 0.6f);
+						Visible = (std::max)(Visible, 0.75f);
+				}
+
+				// Half behind a doorframe or a corner: the lines above all go to the middle of the body, so a shoulder that was plainly in view did
+				// not count (the user's log: a bot facing a player 5 m off with visible=0.00). Two more lines, one to each side.
+				if (!BotOff(128) && Visible <= 0.0f && C.Distance < 3000.0f)
+				{
+					for (float Side : { 30.0f, -30.0f })
+					{
+						const FVector Shoulder{ C.Pos.X - Uy * Side, C.Pos.Y + Ux * Side, C.Pos.Z + 40.0f };
+
+						if (SightWeight(Pawn, HeldWeapon, CamPos, OtherPawn, Shoulder, bThrough) >= 1.0f)
+							Visible += 0.35f;
+					}
 				}
 
 				// is it in front of the bot?
-				float Off = std::atan2(Uy, Ux) * RadToDeg - FacingYaw;
-
-				while (Off > 180.0f) Off -= 360.0f;
-				while (Off < -180.0f) Off += 360.0f;
-
+				const float Off = (float)BotRules::WrappedDegrees(std::atan2(Uy, Ux) * RadToDeg - FacingYaw);
 				const float AbsOff = std::fabs(Off);
 				// Sees well within 110 degrees of where it faces, less out to 180 (see the peripheral floor below) (a player moves the camera about all the time, so the real field of view is far
 				// wider than the screen), and everything for a moment whenever it 'looks around'.
 				// Alert (an enemy seen or a hit taken in the last AlertMemory seconds, or in a fight) it watches far wider, like the game's own AI
 				// switching from its dormant to its alert sight; it still never sees straight behind as well as in front.
-				const bool bAlert = bFighting || bShotsNear || Obs.Now - Brain.EnemyLastSeen < AlertMemory || Obs.Now - Brain.HurtAt < AlertMemory;
+				const bool bAlert = bFighting || bShotsNear || Obs.Now < Brain.AlertUntil || Obs.Now - Brain.EnemyLastSeen < AlertMemory || Obs.Now - Brain.HurtAt < AlertMemory;
 				// Wider than before: a player's camera takes in far more than its screen, so a bot that only saw ahead of itself was at a
 				// disadvantage. Full to 110 degrees, fading to a quarter at 180 (behind it is still seen, just less readily).
 				// The strength of the view (the numbers and their floors live in BotRules::ViewField, shared with the tuning harness).
-				float Field = (float)BotRules::ViewField(AbsOff, bAlert, C.Distance, bCloseSeen);
+				BotRules::SightTuning Tuning;
 
-				if (Obs.Now >= Brain.NextScan)
+				if (BotOff(256))
 				{
-					Brain.ScanUntil = Obs.Now + 0.6f;
-					Brain.NextScan = Obs.Now + RandRange(1.2f, 2.5f);
+					Tuning.FullDeg = 150.0; Tuning.BehindDeg = 180.0; Tuning.BehindFloor = 0.55; Tuning.AlertFloorBehind = 0.6; Tuning.PeriFloor = 0.5;
 				}
 
-				if (Obs.Now < Brain.ScanUntil)
+				float Field = (float)BotRules::ViewField(AbsOff, bAlert, C.Distance, bCloseSeen, Tuning);
+				// a glance round or up covers the front and sides; what is behind is only seen well when the glance goes right round
+				const bool bCanGlance = BotOff(256) || AbsOff <= 130.0f;
+
+				if (Obs.Now < Brain.ScanUntil && (bCanGlance || Brain.bScanBack))
 					Field = (std::max)(Field, 0.9f);
 
 				// A player's camera tilts freely: somebody on a roof, a ramp or a cliff above is picked out about as easily as somebody
 				// level, wherever the bot happens to face. The field above only looks at yaw, so give height its own floor.
-				if (C.Pos.Z - Obs.Pos.Z > 200.0f && C.Distance < 4000.0f)
-					Field = (std::max)(Field, 0.8f);
+				if (C.Pos.Z - Obs.Pos.Z > 200.0f && C.Distance < 4000.0f && bCanGlance)
+					Field = (std::max)(Field, 0.85f);
 
 				if (bFighting)
 					Field = 1.0f; // already looking at the fight
 
 				// footsteps: a player turns round to somebody who can be heard coming
-				if (gFootsteps && C.Info->Speed > 150.0f && C.Distance < FootstepRange(C.Info->Speed) * 0.5f)
-					Field = (std::max)(Field, 0.85f);
+				if (gFootsteps && C.Info->Speed > 150.0f && C.Distance < FootstepRange(C.Info->Speed) * 0.75f)
+					Field = (std::max)(Field, 0.92f);
 
 				float Boost = 1.0f;
 
-				if (C.Info->Speed > 450.0f) Boost *= 1.5f;
+				if (C.Distance < 600.0f) Boost *= 2.2f;
+				else if (C.Distance < 1200.0f) Boost *= 1.6f;
+				if (C.Info->Speed > 300.0f) Boost *= 1.3f;
+				if (C.Info->Speed > 450.0f) Boost *= 1.4f;
 				if (C.Info->Speed > 700.0f) Boost *= 1.2f;
-				if (Obs.Now - C.Info->LastFired < 1.5f && C.Distance < 3500.0f) Boost *= 3.0f;
-
-				// each enemy is noticed on its own; somebody new starts from nothing (unless something is shooting at the bot), and an enemy
-				// not seen for 10 s is forgotten
-				std::erase_if(Brain.AwareOf, [&](const BotBrainState::FAwareOf& A) { return Obs.Now - A.Updated > 10.0f; });
+				if (Obs.Now - C.Info->LastFired < 2.0f && C.Distance < 4000.0f) Boost *= 3.5f;
 
 				auto Found = std::find_if(Brain.AwareOf.begin(), Brain.AwareOf.end(), [&](const BotBrainState::FAwareOf& A) { return A.Pawn == (void*)C.Info->Pawn; });
 
@@ -6657,7 +7411,6 @@ namespace BotBrain
 					Found->Since = -1.0f;
 
 				float& Awareness = Found->Value;
-				Found->Updated = Obs.Now;
 
 				const float Rate = (float)BotRules::NoticeRate(Visible, Field, Boost, C.Distance, bAlert, Brain.Alertness);
 
@@ -6671,6 +7424,11 @@ namespace BotBrain
 				// being hit tells it who to look for (seeing them still takes a clear line)
 				if (C.bAttacker)
 					Awareness = 1.5f;
+
+				// Only refresh Updated while actually seeing or still aware of the target so forgotten
+				// occluded pawns expire cleanly after 10s.
+				if (Visible > 0.0f || Awareness > 0.05f || C.bAttacker)
+					Found->Updated = Obs.Now;
 
 				// Diagnostics: a close human that is not (yet) noticed, with the numbers that decide it.
 				if (!C.Info->bIsBot && C.Distance < 500.0f && Awareness < 1.0f && Obs.Now >= Brain.NoticeLogAt)
@@ -6708,7 +7466,8 @@ namespace BotBrain
 				float Score = C.Distance;
 				if (!C.Info->bIsBot) Score *= 0.5f;
 				if (C.bAttacker) Score *= 0.4f;
-				if ((void*)OtherPawn == (void*)Brain.AimTarget) Score *= 0.7f;
+				if ((void*)OtherPawn == (void*)Brain.AimTarget)
+					Score *= (Brain.State == EBotBrainState::Engage ? 0.45f : 0.7f);
 				if (C.Cost >= 100000.0f) Score += 100000.0f; // downed, with somebody still standing nearby
 
 				if (Score < ChosenScore)
@@ -6716,6 +7475,30 @@ namespace BotBrain
 					ChosenScore = Score;
 					Chosen = &C;
 					ChosenVisible = 1.0f;
+				}
+			}
+
+			// The one it is fighting went behind something a moment ago: it does not turn to whoever else happens to be in view, unless that one is
+			// shooting at it or much closer.
+			bool bHoldOn = false;
+
+			if (!BotOff(32768) && Chosen && Brain.State == EBotBrainState::Engage && Brain.AimTarget && (void*)Chosen->Info->Pawn != (void*)Brain.AimTarget && !Chosen->bAttacker)
+			{
+				auto Known = std::find_if(Brain.AwareOf.begin(), Brain.AwareOf.end(), [&](const BotBrainState::FAwareOf& A) { return A.Pawn == (void*)Brain.AimTarget; });
+
+				if (Known != Brain.AwareOf.end() && Obs.Now - Known->LastSeenAt < 1.5f && Chosen->Distance > 0.6f * Dist2D(Obs.Pos, Known->LastSeenPos))
+				{
+					for (const auto& C : Candidates)
+					{
+						if ((void*)C.Info->Pawn == (void*)Brain.AimTarget && C.Info->Pawn && C.Info->Pawn->IsValidLowLevel() && !C.Info->Pawn->IsActorBeingDestroyed() && C.Info->Pawn->GetHealth() > 0.0f)
+							bHoldOn = true;
+					}
+
+					if (bHoldOn)
+					{
+						Chosen = nullptr;
+						ChosenVisible = 0.0f;
+					}
 				}
 			}
 
@@ -6727,12 +7510,21 @@ namespace BotBrain
 
 				for (auto& C : Candidates)
 				{
-					auto Known = std::find_if(Brain.AwareOf.begin(), Brain.AwareOf.end(), [&](const BotBrainState::FAwareOf& A) { return A.Pawn == (void*)C.Info->Pawn; });
+					auto* CandPawn = C.Info->Pawn;
+					if (!CandPawn || !CandPawn->IsValidLowLevel() || CandPawn->IsActorBeingDestroyed() || CandPawn->GetHealth() <= 0.0f)
+						continue;
+
+					auto Known = std::find_if(Brain.AwareOf.begin(), Brain.AwareOf.end(), [&](const BotBrainState::FAwareOf& A) { return A.Pawn == (void*)CandPawn; });
 
 					if (Known == Brain.AwareOf.end() || Obs.Now - Known->LastSeenAt > EnemyMemoryTime)
 						continue;
 
-					const float Score = Dist2D(Obs.Pos, Known->LastSeenPos) * (C.bAttacker ? 0.3f : 1.0f);
+					float Score = Dist2D(Obs.Pos, Known->LastSeenPos);
+					if (!C.Info->bIsBot) Score *= 0.5f;
+					if (C.bAttacker) Score *= 0.3f;
+					if ((void*)CandPawn == (void*)Brain.AimTarget) Score *= 0.5f;
+					if (C.Cost >= 100000.0f) Score += 100000.0f;
+					if (bHoldOn && (void*)CandPawn == (void*)Brain.AimTarget) Score = -1.0f;
 
 					if (Score < BestMemory)
 					{
@@ -6747,6 +7539,10 @@ namespace BotBrain
 					for (auto& C : Candidates)
 					{
 						if (!C.bAttacker)
+							continue;
+
+						auto* CandPawn = C.Info->Pawn;
+						if (!CandPawn || !CandPawn->IsValidLowLevel() || CandPawn->IsActorBeingDestroyed() || CandPawn->GetHealth() <= 0.0f)
 							continue;
 
 						// a person can tell roughly which way a shot came from: up to 15 degrees out, the same for the whole hit
@@ -6778,7 +7574,20 @@ namespace BotBrain
 				Obs.EnemyHealth = Other.Health;
 				Obs.EnemyShield = Other.Shield;
 				Obs.EnemyWeaponScore = Other.WeaponScore;
+				Obs.EnemyLastFired = Other.LastFired;
 				Obs.bEnemyVisible = ChosenVisible > 0.0f;
+
+				// off the ground and going somewhere: gliding in, thrown by a pad, or falling off a build (a hop does not count)
+				if (Obs.bEnemyVisible && !BotOff(1024))
+				{
+					static int MoveOffset = Pawn->GetOffset("CharacterMovement");
+					auto Movement = Other.Pawn->Get<UObject*>(MoveOffset);
+					static int ModeOffset = Movement ? Movement->GetOffset("MovementMode") : -1;
+
+					if (Movement && ModeOffset > 0 && Movement->Get<uint8_t>(ModeOffset) != 1)
+						Obs.bEnemyAirborne = !TraceBlocked(Other.Pawn, nullptr, FVector{ Obs.EnemyPos.X, Obs.EnemyPos.Y, Obs.EnemyPos.Z - 100.0f },
+							FVector{ Obs.EnemyPos.X, Obs.EnemyPos.Y, Obs.EnemyPos.Z - 600.0f });
+				}
 
 				// The camera can see over or round something the gun cannot shoot past (a player gets "blocked" there and steps out).
 				if (Obs.bEnemyVisible)
@@ -6793,6 +7602,22 @@ namespace BotBrain
 							break;
 						}
 					}
+
+					// and at a shoulder that shows past cover (the same points the eyes use)
+					if (!BotOff(128) && !Obs.bEnemyShootable)
+					{
+						const float Ex = Obs.EnemyPos.X - Obs.Pos.X, Ey = Obs.EnemyPos.Y - Obs.Pos.Y;
+						const float El = (std::max)(std::sqrt(Ex * Ex + Ey * Ey), 1.0f);
+
+						for (float Side : { 30.0f, -30.0f })
+						{
+							if (SightClear(Pawn, HeldWeapon, Muzzle, Other.Pawn, FVector{ Obs.EnemyPos.X - Ey / El * Side, Obs.EnemyPos.Y + Ex / El * Side, Obs.EnemyPos.Z + 40.0f }))
+							{
+								Obs.bEnemyShootable = true;
+								break;
+							}
+						}
+					}
 				}
 
 				// pointing at this bot: within about a body width of it (wider up close), at a distance a shot could matter
@@ -6805,6 +7630,21 @@ namespace BotBrain
 					Obs.bEnemyAimingAtMe = Off < Allowed;
 				}
 			}
+		}
+
+		// Now that enemy perception has populated Obs.bHasEnemy / Obs.EnemyDist, evaluate range-appropriate best gun
+		// and shotgun-to-spray follow-up swaps (previously checked before enemy perception ran).
+		if (Obs.bHasEnemy && Obs.bHoldingGun && HeldWeapon)
+		{
+			auto HeldDef = (UObject*)HeldWeapon->GetWeaponData();
+			UObject* Wanted = Obs.EnemyDist < 900.0f
+				? (Obs.BestCloseGunDef ? Obs.BestCloseGunDef : Obs.BestGunDef)
+				: (Obs.BestLongGunDef ? Obs.BestLongGunDef : Obs.BestGunDef);
+
+			if (Now < Brain.FollowUpUntil && Obs.BestSprayGunDef && Obs.bHeldShotgun)
+				Wanted = Obs.BestSprayGunDef; // finishing a weak enemy after a shotgun hit
+
+			Obs.bHoldingBestGun = HeldDef == Wanted;
 		}
 
 		// something flying at the bot (a rocket): when would it arrive, and from which way
@@ -6837,50 +7677,71 @@ namespace BotBrain
 
 		Mark(5);
 
-		// the closest recent noise that came from somebody else
+		// the closest recent noise that came from somebody else (gunshots, chests, building)
 		{
 			float BestDistance2 = 1e30f;
 
 			for (auto& Sound : gSounds)
 			{
+				if (gBotWatch && Sound.bHuman)
+					continue;
 				if (Obs.Now - Sound.Time > 8.0f || Sound.Source == Pawn || (Sound.Team != -1 && Sound.Team == SelfTeam))
 					continue;
 
 				const float Distance = Dist2D(Obs.Pos, Sound.Pos);
 
-				if (Distance > Sound.Radius || Distance < 400.0f || Distance >= BestDistance2)
+				// Remove the old 150u blind spot: a gunshot right behind a wall must be heard.
+				if (Distance > Sound.Radius || Distance >= BestDistance2)
 					continue;
 
 				BestDistance2 = Distance;
 				Obs.bHeardSound = true;
+				Obs.bHeardLoud = (Sound.bHuman && Sound.Radius >= 2500.0f) || (Sound.Radius >= 2500.0f && Distance < 2200.0f);
 				Obs.SoundPos = Sound.Pos;
 				Obs.SoundTime = Sound.Time;
 			}
 		}
 
-		// footsteps of somebody else on the move, within the range the game gives them
+		// footsteps of somebody else on the move, within the range the game gives them.
+		// Never overwrite a loud gunshot unless the footstep is an immediate close flank (< 650u),
+		// and use a 1.2s refresh instead of 8s deafness so bots continuously track nearby movement.
 		if (gFootsteps && Obs.Now >= Brain.NextFootHeard)
 		{
-			float Nearest = Obs.bHeardSound ? Dist2D(Obs.Pos, Obs.SoundPos) : 1e30f;
+			float Nearest = Obs.bHeardSound ? (Obs.bHeardLoud ? 650.0f : Dist2D(Obs.Pos, Obs.SoundPos)) : 1e30f;
+			bool bHeardFoot = false;
 
 			for (auto& Other : gPawns)
 			{
-				if (Other.Pawn == Pawn || Other.Team == SelfTeam || (Other.bIsBot && !bBotsFightBots) || Other.Speed < 150.0f)
+				if (Other.Pawn == Pawn || Other.Team == SelfTeam || (Other.bIsBot && !bBotsFightBots) || (gBotWatch && !Other.bIsBot) || Other.Speed < 130.0f)
 					continue;
 
 				const float Distance = Dist2D(Obs.Pos, Other.Pos);
 
-				if (Distance < 400.0f || Distance >= Nearest || Distance > FootstepRange(Other.Speed) || std::fabs(Other.Pos.Z - Obs.Pos.Z) > 1500.0f)
+				// Lowered min cutoff from 400u to 50u so footsteps right outside a box or on the next floor are heard.
+				if (Distance < 50.0f || Distance >= Nearest || Distance > FootstepRange(Other.Speed) || std::fabs(Other.Pos.Z - Obs.Pos.Z) > 1500.0f)
 					continue;
 
 				Nearest = Distance;
+				bHeardFoot = true;
 				Obs.bHeardSound = true;
+				Obs.bHeardLoud = Distance < 650.0f; // very close footsteps demand immediate attention
 				Obs.SoundPos = Other.Pos;
 				Obs.SoundTime = Obs.Now;
 			}
 
-			if (Nearest < 1e29f && Obs.SoundTime == Obs.Now)
-				Brain.NextFootHeard = Obs.Now + 8.0f;
+			if (bHeardFoot)
+			{
+				Brain.NextFootHeard = Obs.Now + 1.2f;
+				if (Nearest < 1000.0f)
+				{
+					Brain.AlertUntil = (std::max)(Brain.AlertUntil, Obs.Now + 6.0f);
+					if (!Obs.bHasEnemy)
+					{
+						Brain.AttnYaw = std::atan2(Obs.SoundPos.Y - Obs.Pos.Y, Obs.SoundPos.X - Obs.Pos.X) * RadToDeg;
+						Brain.AttnUntil = (std::max)(Brain.AttnUntil, Obs.Now + 0.7f);
+					}
+				}
+			}
 		}
 
 		Mark(6);
@@ -6912,11 +7773,23 @@ namespace BotBrain
 				if (bBad)
 					continue;
 
+				const bool bSmallLoot = Pickup.Kind == EBotItemKind::Ammo || Pickup.Kind == EBotItemKind::Material || Pickup.Kind == EBotItemKind::Trap;
+
+				if (Pickup.Kind == EBotItemKind::Launcher && (Obs.LauncherDef || Obs.FreeSlots <= 0))
+					continue;
+
 				if (Pickup.Kind == EBotItemKind::Gun)
 				{
 					// An upgrade, or any gun while a slot is empty: the pile a fight leaves behind is mostly the
 					// same tier as what the winner holds, and it used to be skipped for not being strictly better.
 					if (Pickup.Score <= Obs.BestGunScore && Obs.FreeSlots <= 0)
+						continue;
+				}
+				else if (bSmallLoot)
+				{
+					// these take no gun slot. Materials are worth a walk while it is short of them; ammo only when it is right there (the bots' magazines refill
+					// themselves, but a player hoovers up what lies around a chest); traps until it carries a few.
+					if ((Pickup.Kind == EBotItemKind::Material && Obs.BuildMats >= 900) || (Pickup.Kind == EBotItemKind::Trap && Obs.TrapCount >= 3))
 						continue;
 				}
 				else if (Obs.FreeSlots <= 0 || Obs.HealCount >= 6)
@@ -6930,26 +7803,38 @@ namespace BotBrain
 					continue;
 
 				const float Distance = Dist2D(Obs.Pos, Pickup.Pos);
+				const float Reach = Pickup.Kind == EBotItemKind::Ammo ? 700.0f
+					: (Pickup.Kind == EBotItemKind::Material ? (Obs.BuildMats < 150 ? 1600.0f : 900.0f)
+					: (Pickup.Kind == EBotItemKind::Trap ? 1400.0f : PickupSearchRadius));
 
-				if (Distance > PickupSearchRadius)
+				if (Distance > Reach || std::fabs(Dz) > (bSmallLoot ? 300.0f : 600.0f))
 					continue;
 
-				// Prefer a gun that fills a missing core role and penalise height: a pistol on the
-				// next floor is not worth walking upstairs for while an AR sits at the same level
-				// (Syndicate BotLootPlan::LootCost).
+				// Value is higher = better: boost missing core roles (unarmed / missing close or long gun / no heals)
+				// and give the currently targeted pickup mild hysteresis so equal-value drops do not thrash.
 				float Need = 1.0f;
 
 				if (Pickup.Kind == EBotItemKind::Gun)
-					Need = (!Obs.BestCloseGunDef || !Obs.BestLongGunDef) ? 0.5f : 1.2f;
+					Need = !Obs.bHasGun ? 2.0f : ((!Obs.BestCloseGunDef || !Obs.BestLongGunDef) ? 1.5f : 1.0f);
 				else if (Pickup.Kind == EBotItemKind::Heal && Obs.HealCount == 0)
-					Need = 0.6f;
+					Need = 1.5f;
+				else if (Pickup.Kind == EBotItemKind::Material)
+					Need = Obs.BuildMats < 100 ? 1.6f : (Obs.BuildMats < 300 ? 1.0f : 0.5f);
+
+				if (Brain.bHasTarget && Brain.TargetKind == EBotTarget::Pickup && Brain.TargetPickup == (void*)Pickup.Pickup)
+					Need *= 1.25f;
 
 				const float Value = (float)Pickup.Score * Need
 					/ ((1.0f + Distance / 1000.0f) * (1.0f + std::fabs(Dz) / 600.0f));
 
 				if (Value > BestValue)
 				{
-					// only loot in view counts (answers are kept for a moment)
+					// Validate cached pickup actor before tracing/selecting.
+					if (!Pickup.Pickup || !Pickup.Pickup->IsValidLowLevel() || Pickup.Pickup->IsActorBeingDestroyed())
+						continue;
+
+					// only loot in view counts (keep positive sight for 1.5s, but re-check unseen items every 0.35s
+					// so a bot entering a house or rounding a doorframe immediately spots indoor loot).
 					bool bSeen = false;
 					bool bKnown = false;
 
@@ -6963,17 +7848,22 @@ namespace BotBrain
 					if (!bKnown)
 					{
 						bSeen = HasSight(Pawn, Obs.Pos, Pickup.Pickup, Pickup.Pos);
-						Brain.PickupSight.push_back({ (void*)Pickup.Pickup, Obs.Now + 1.5f, bSeen });
+						Brain.PickupSight.push_back({ (void*)Pickup.Pickup, Obs.Now + (bSeen ? 1.5f : 0.35f), bSeen });
 					}
 
-					// (Tried 2026-11-11: letting under-equipped bots go for loot they cannot see, to make them search houses. A bots-only match then had
-					// about half the weapon pick-ups of the one before, so it is out again; searching buildings needs real room-by-room goals.)
-					if (!bSeen)
+					// If unarmed and a gun is on the same floor right nearby (e.g. just inside a room/doorframe),
+					// let the bot search into the room for it instead of walking past the house empty-handed.
+					// (25 m now, was 7.5: a gun in the next room was ignored by a bot that had none)
+					const bool bCloseIndoorGun = !Obs.bHasGun && Pickup.Kind == EBotItemKind::Gun
+						&& Distance < (BotOff(16384) ? 750.0f : 2500.0f) && std::fabs(Dz) < (BotOff(16384) ? 160.0f : 200.0f);
+
+					if (!bSeen && !bCloseIndoorGun)
 						continue;
 
 					BestValue = Value;
 					Obs.bHasPickup = true;
 					Obs.bPickupIsGun = Pickup.Kind == EBotItemKind::Gun;
+					Obs.PickupKind = Pickup.Kind;
 					Obs.PickupPos = Pickup.Pos;
 					Obs.PickupPtr = Pickup.Pickup;
 				}
@@ -6989,6 +7879,22 @@ namespace BotBrain
 	// Decision helpers - state transitions, goal choice, path following and the
 	// movement/unstuck routines that Decide() composes into a BotAction.
 	// ===========================================================================
+	// Central goal reset so preemptions, invalidations, and state changes never orphan
+	// bBreaking, HarvestActor, TargetChest, SkybaseSupport, or stale NavPath/TargetKind.
+	inline void ClearGoal(BotBrainState& Brain)
+	{
+		Brain.bHasTarget = false;
+		Brain.TargetKind = EBotTarget::None;
+		Brain.TargetChest = nullptr;
+		Brain.TargetPickup = nullptr;
+		Brain.bBreaking = false;
+		Brain.BreakUntil = 0.0f;
+		Brain.HarvestActor = nullptr;
+		Brain.SkybaseSupport = nullptr;
+		Brain.NavPath.clear();
+		Brain.bNavWanted = false;
+	}
+
 	inline void SetState(BotBrainState& Brain, EBotBrainState NewState, float Now, int Id)
 	{
 		if (Brain.State == NewState)
@@ -7001,23 +7907,26 @@ namespace BotBrain
 
 		if (NewState == EBotBrainState::Ground && Brain.FirstGroundTime <= 0.0f)
 			Brain.FirstGroundTime = Now;
-		Brain.bHasTarget = false;
-		Brain.TargetKind = EBotTarget::None;
+
+		ClearGoal(Brain);
 		Brain.BlockedAccum = 0.0f;
 		Brain.BlockedEvents = 0;
 		Brain.HealStart = 0.0f;
-
-		// A break (smashing a fence or wall on the way somewhere) belongs to the state it was started in. Leaving that state for a fight, a
-		// retreat or a heal must cancel it: otherwise bBreaking stayed set after the fight, and the ground state then never re-engaged anybody.
-		Brain.bBreaking = false;
-		Brain.BreakUntil = 0.0f;
-		Brain.HarvestActor = nullptr;
+		Brain.bPerching = false;
+		Brain.WalkToVehicle = nullptr;
+		Brain.LookAroundUntil = 0.0f;
+		Brain.StairsAfterUntil = 0.0f;
 
 		// A fresh fight gets first refusal on the build budget: a traversal/storm climb may have
 		// set NextRampPlan to a long cooldown, and a bot that cannot answer an engagement with
 		// height never gets to crank a 90 at all.
 		if (NewState == EBotBrainState::Engage)
 			Brain.NextRampPlan = 0.0f;
+		else
+		{
+			Brain.bHasBuildFightBaseZ = false;
+			Brain.bEnemyIsHuman = false;
+		}
 
 		Brain.LoopTravel = 0.0f;
 		Brain.LoopNextPoint = 500.0f;
@@ -7028,7 +7937,8 @@ namespace BotBrain
 	{
 		for (auto& Visited : Brain.VisitedChests)
 		{
-			if (Dist2D(Visited, Chest) < 300.0f)
+			// Check Z too so visiting a chest on one floor does not cross off chests on other floors of the same house.
+			if (Dist2D(Visited, Chest) < 300.0f && std::fabs(Visited.Z - Chest.Z) < 180.0f)
 				return true;
 		}
 
@@ -7087,23 +7997,39 @@ namespace BotBrain
 	}
 
 	// The nearest chest worth walking to: unopened (by anybody), inside the circle the bot is heading for, not one that already stalled several bots.
-	inline int FindNearestChest(const BotBrainState& Brain, const BotObservation& Obs, const FVector& From, float MaxDistance)
+	inline int FindNearestChest(const BotBrainState& Brain, const BotObservation& Obs, const FVector& From, float MaxDistance, bool bDesperate = false)
 	{
-		float Best = MaxDistance;
+		float Best = 1e9f;
 		int Found = -1;
 
 		FVector ZoneC{};
 		float ZoneR = 0.0f;
 		const bool bZone = ZoneGoalOf(Brain, Obs, ZoneC, ZoneR);
-		const float ZoneLimit = ZoneR - (std::min)(800.0f, ZoneR * 0.1f);
+		// Match DecideWalking's StormMargin() so bots do not thrash between chests near the edge and storm rotation.
+		const float ZoneLimit = ZoneR - (std::min)(StormMargin() + 200.0f, ZoneR * 0.45f);
 
 		for (size_t i = 0; i < gChests.size(); ++i)
 		{
 			// a chest on another level costs the way round (stairs, a path down the cliff), so it counts as further away
 			const float Height = std::fabs(gChests[i].Z - From.Z);
 			const float Distance = Dist2D(From, gChests[i]) + (Height > 250.0f ? (Height - 250.0f) * 4.0f : 0.0f);
+			float Score = Distance;
+			const long long Building = BotOff(128) || i >= gChestBuilding.size() ? 0 : gChestBuilding[i];
 
-			if (Distance >= Best)
+			// Finish the building it is in (upstairs too) before the one next door, and mostly leave a building somebody else is in to them
+			// (the user, 2026-12-13: "a low to medium at least possibility of multiple bots going into one building").
+			if (Building != 0 && Building == Brain.Building && Obs.Now < Brain.BuildingUntil)
+				Score = Dist2D(From, gChests[i]) * 0.35f + Height;
+			else if (Building != 0)
+			{
+				auto Claim = gBuildingClaims.find(Building);
+
+				if (Claim != gBuildingClaims.end() && Claim->second.first != (void*)Obs.SelfPawn && Obs.Now < Claim->second.second
+					&& !BotRules::JoinsTakenBuilding((unsigned long long)(uintptr_t)Obs.SelfPawn, Building))
+					Score += 2500.0f;
+			}
+
+			if (Distance >= MaxDistance || Score >= Best)
 				continue;
 
 			if (i < gChestLooted.size() && gChestLooted[i])
@@ -7118,7 +8044,7 @@ namespace BotBrain
 			if (GoalFailed(gChests[i], Obs.Now))
 				continue;
 
-			if (!gChestFails.empty())
+			if (!bDesperate && !gChestFails.empty())
 			{
 				auto Failed = gChestFails.find(ChestKey(gChests[i]));
 
@@ -7140,7 +8066,7 @@ namespace BotBrain
 				}
 			}
 
-			Best = Distance;
+			Best = Score;
 			Found = (int)i;
 		}
 
@@ -7296,9 +8222,10 @@ namespace BotBrain
 				UObject* Other = nullptr;
 				FVector Point{};
 
+				// Trace each step downward from just above Z (not from Top.Z + 60, which hit Top on every iteration).
 				if (!TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon,
-					FVector{ X, Y, Top.Z + 60.0f }, FVector{ X, Y, Z }, nullptr, nullptr, &Other, &Point))
-					break;
+					FVector{ X, Y, Z + 140.0f }, FVector{ X, Y, Z - 20.0f }, nullptr, nullptr, &Other, &Point))
+					continue;
 
 				if (Other && Other->IsA(ABuildingSMActor::StaticClass()) && ((AActor*)Other)->GetName().rfind("PBWA_", 0) == 0)
 				{
@@ -7410,7 +8337,13 @@ namespace BotBrain
 		Brain.NextVehicleAt = Obs.Now + 90.0f;
 
 		const bool bFlee = bEmergency && Obs.bHasEnemy;
-		const FVector Away{ Obs.Pos.X - Brain.EnemyLastPos.X, Obs.Pos.Y - Brain.EnemyLastPos.Y, Obs.Pos.Z };
+		FVector Away = Best->Pos;
+		if (bFlee)
+		{
+			const float Fx = Obs.Pos.X - Brain.EnemyLastPos.X, Fy = Obs.Pos.Y - Brain.EnemyLastPos.Y;
+			const float Fl = (std::max)(1.0f, std::sqrt(Fx * Fx + Fy * Fy));
+			Away = FVector{ Obs.Pos.X + Fx / Fl * 3500.0f, Obs.Pos.Y + Fy / Fl * 3500.0f, Obs.Pos.Z };
+		}
 		Brain.RideGoal = bFlee ? Away : PickWanderPoint(Best->Pos, 6000.0f);
 
 		static int Logged = 0;
@@ -7557,6 +8490,50 @@ namespace BotBrain
 
 	// Walks towards Goal and reacts to obstacles: low-only block = a step (jump), low+high = a wall (go round it),
 	// and a progress check (did we actually move along our heading?) as the backstop for everything the probes miss.
+	// In a fight the bot steers directly (strafing, stepping out of its own line of fire, closing to its range) and that movement never looked at what was in the way:
+	// only MoveToward (walking to a point) hops railings and breaks props. So a bot strafing or closing in on somebody pressed into a crate, a fence or a car until its strafe
+	// timer ran out (the user, 2026-12-10: "they get stuck, they don't think to jump over or break a prop"). Here: something low or hoppable ahead -> jump it; a real wall ->
+	// strafe the other way at once. The probes look along the last decision's heading, so this only acts when the bot is still going roughly that way.
+	inline void CombatObstacle(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action)
+	{
+		// Retired 2026-12-10 (iter33-35 A/B): with it on, deaths within a minute of landing went 36 -> 55, pickaxe deaths 23 -> 40% and survival fell at every
+		// checkpoint; switched off (iter35off2) everything came back to iter30 levels. Kept for reference; nothing calls it into action any more.
+		return;
+
+		if (!Action.bDriveXY || !Obs.bProbed || !Obs.bLowBlocked || Obs.MovementMode != 1)
+			return;
+
+		const float AskYaw = std::atan2(Action.DirY, Action.DirX) * RadToDeg;
+		const float LastYaw = std::atan2(Brain.LastAction.DirY, Brain.LastAction.DirX) * RadToDeg;
+
+		if (std::fabs(NormalizeAngle(AskYaw - LastYaw)) > 45.0f || Dist2D(Obs.Pos, Obs.BlockerPoint) > 320.0f)
+			return;
+
+		if (!Obs.bHighBlocked || Obs.bHopOver)
+		{
+			if (Obs.Now >= Brain.NextJumpAllowed)
+			{
+				Action.bJump = true;
+
+				if (Obs.bHopOver)
+					Brain.HopZImpulse = 600.0f;
+
+				Brain.NextJumpAllowed = Obs.Now + 0.9f;
+			}
+
+			return;
+		}
+
+		Brain.CombatSide = -Brain.CombatSide;
+		Brain.NextCombatSideAt = Obs.Now + RandRange(2.0f, 4.0f);
+		Brain.StrafeMode = 1;
+		Brain.StrafeUntil = Obs.Now + RandRange(0.4f, 0.9f);
+		SteerDir(Action, -Action.DirX, -Action.DirY, Action.Speed);
+	}
+
+	inline bool MustMove(const BotBrainState& Brain, const BotObservation& Obs);
+	inline bool PlayerBuilt(UObject* Actor);
+
 	inline void MoveToward(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action, const FVector& FinalGoal, float Speed, int Id)
 	{
 		// long trips follow the navmesh route when the map has one
@@ -7572,19 +8549,21 @@ namespace BotBrain
 				Brain.NavQueryAt = 0.0f;
 			}
 
+			// Check NavJump BEFORE advancing NavIndex (with a 260u trigger) so sprinting bots
+			// (~100u per 6Hz decision) do not step across a 10u (180-190u) dead-zone without jumping.
+			if (Brain.NavIndex < Brain.NavPath.size() && Brain.NavIndex < Brain.NavJump.size() && Brain.NavJump[Brain.NavIndex]
+				&& Dist2D(Obs.Pos, Brain.NavPath[Brain.NavIndex]) < 260.0f && Obs.MovementMode == 1 && Obs.Now >= Brain.NextJumpAllowed)
+			{
+				Action.bJump = true;
+				Brain.NextJumpAllowed = Obs.Now + 0.7f;
+			}
+
 			while (Brain.NavIndex < Brain.NavPath.size() && Dist2D(Obs.Pos, Brain.NavPath[Brain.NavIndex]) < 180.0f)
 				++Brain.NavIndex;
 
 			if (Brain.NavIndex < Brain.NavPath.size())
 			{
 				Goal = Brain.NavPath[Brain.NavIndex];
-
-				// the next stretch is a hop over something low
-				if (Brain.NavIndex < Brain.NavJump.size() && Brain.NavJump[Brain.NavIndex] && Dist2D(Obs.Pos, Goal) < 190.0f && Obs.MovementMode == 1 && Obs.Now >= Brain.NextJumpAllowed)
-				{
-					Action.bJump = true;
-					Brain.NextJumpAllowed = Obs.Now + 0.7f;
-				}
 			}
 			else if (!Brain.NavPath.empty())
 			{
@@ -7626,13 +8605,40 @@ namespace BotBrain
 			}
 		}
 
-		// Following a route from the map, the route knows better than the probes: stairs, ramps and doorways look like walls to a ray straight ahead.
-		// Only not getting anywhere (below) makes the bot doubt the route.
-		const bool bRouted = !Brain.NavPath.empty() && Brain.NavIndex < Brain.NavPath.size() && Brain.NavPathTime > 0.0f && Obs.Now - Brain.NavPathTime < 12.0f;
+		// Held up: told to move and barely moving. A player jumps at once, without working out what is in the way; the rays below miss rails,
+		// slats and odd shapes (the user, 2026-12-13: "bots don't attempt to jump over stuff"). The direct push upwards, as the jump ability
+		// alone is often refused to a bot's pawn.
+		if (!BotOff(8192) && Brain.BlockedAccum > 0.3f && Obs.MovementMode == 1 && !Brain.bBreaking && Obs.Now >= Brain.NextJumpAllowed)
+		{
+			Action.bJump = true;
+			Brain.HopZImpulse = 600.0f;
+			Brain.NextJumpAllowed = Obs.Now + 0.9f;
 
-		// an obstacle seen well ahead: start curving round it now, without counting it as being blocked
+			static int HeldUp = 0;
+
+			if (++HeldUp <= 25)
+				LOG_INFO(LogBots, "BotHop #{} is held up and jumps (blocker {})", Id, Obs.BlockerActor ? Obs.BlockerActor->GetName() : std::string("unseen"));
+		}
+
+		// No time to find a way round somebody's wall with the storm on: through it.
+		if (!BotOff(32768) && MustMove(Brain, Obs) && Brain.BlockedAccum > 0.7f && !Brain.bBreaking && Obs.BlockerActor && PlayerBuilt(Obs.BlockerActor)
+			&& Dist2D(Obs.Pos, Obs.BlockerPoint) < 260.0f && IsBreakableBlocker(Brain, Obs.BlockerActor))
+		{
+			StartBreak(Brain, Obs, Id, "a wall between it and the circle");
+			return;
+		}
+
+		// Following a route from the map, the route knows better than the probes: stairs, ramps and doorways look like walls to a ray straight ahead.
+		// Keep bRouted true for the entire active path (dropping it at 12s pushed bots off stairs and into doorframes).
+		const bool bRouted = !Brain.NavPath.empty() && Brain.NavIndex < Brain.NavPath.size();
+
+		// an obstacle seen well ahead: store a world-space AvoidDir so waypoint changes cannot rotate us back into the wall
 		if (!bRouted && Obs.bSoftDeflect && Obs.bHasDeflection && Brain.EscapeUntil <= Obs.Now)
 		{
+			float Ax = Dx, Ay = Dy;
+			RotateDir(Ax, Ay, Obs.DeflectionAngle);
+			Brain.AvoidDir = FVector{ Ax, Ay, 0.0f };
+			Brain.bHaveAvoidDir = true;
 			Brain.AvoidAngle = Obs.DeflectionAngle;
 			Brain.AvoidUntil = Obs.Now + 0.7f;
 		}
@@ -7722,6 +8728,9 @@ namespace BotBrain
 			if (Obs.Now >= Brain.NextJumpAllowed)
 			{
 				Action.bJump = true;
+
+				if (!BotOff(8192))
+					Brain.HopZImpulse = 600.0f;
 				Brain.NextJumpAllowed = Obs.Now + 0.6f;
 			}
 		}
@@ -7804,7 +8813,11 @@ namespace BotBrain
 				NavAddSeed(FVector{ Obs.Pos.X, Obs.Pos.Y, Obs.Pos.Z - 88.0f }, 2500.0f); // learn this neighbourhood
 
 			// the same obstacle again and again (a railing, a fence, a thin wall): smash it with the pickaxe
-			if (Brain.BlockedEvents >= 1 && !Brain.bBreaking && Obs.BlockerActor && !BreakBudgetSpent(Brain, Obs.Now))
+			// ...but not while it follows a way out StruggleCheck measured as clear: iter38 bot 60 got a 960u-clear plan and in the same second started
+			// pickaxing a 200-health wall trim instead, and was still there 6 s later ("STILL STUCK"). Once the plan runs out, breaking is allowed again.
+			const bool bFollowingPlan = Brain.bEscapePlanned && Brain.EscapeUntil > Obs.Now;
+
+			if (Brain.BlockedEvents >= 1 && !Brain.bBreaking && !bFollowingPlan && Obs.BlockerActor && !BreakBudgetSpent(Brain, Obs.Now))
 			{
 				const bool bPlayerBuilt = Obs.BlockerActor->GetName().rfind("PBWA_", 0) == 0;
 
@@ -7853,8 +8866,15 @@ namespace BotBrain
 			}
 			else
 			{
+				// Commit to the open deflection side (or consistent CombatSide) instead of flipping randomly every block,
+				// which caused left-right-left corner oscillation.
 				float Sx = Dx, Sy = Dy;
-				RotateDir(Sx, Sy, (rand() & 1) ? 100.0f : -100.0f);
+				const float TurnSign = Obs.bHasDeflection
+					? (Obs.DeflectionAngle >= 0.0f ? 1.0f : -1.0f)
+					: (Brain.CombatSide >= 0.0f ? 1.0f : -1.0f);
+				if (Brain.BlockedEvents >= 2)
+					Brain.CombatSide = -Brain.CombatSide;
+				RotateDir(Sx, Sy, 100.0f * TurnSign);
 				Brain.SidestepDir = FVector{ Sx, Sy, 0.0f };
 				Brain.SidestepUntil = Obs.Now + 0.8f;
 
@@ -7985,9 +9005,16 @@ namespace BotBrain
 		}
 		else if (Brain.AvoidUntil > Obs.Now)
 		{
-			float Ax = Dx, Ay = Dy;
-			RotateDir(Ax, Ay, Brain.AvoidAngle);
-			SteerDir(Action, Ax, Ay, Speed);
+			if (Brain.bHaveAvoidDir)
+			{
+				SteerDir(Action, Brain.AvoidDir.X, Brain.AvoidDir.Y, Speed);
+			}
+			else
+			{
+				float Ax = Dx, Ay = Dy;
+				RotateDir(Ax, Ay, Brain.AvoidAngle);
+				SteerDir(Action, Ax, Ay, Speed);
+			}
 		}
 		else
 		{
@@ -7998,15 +9025,29 @@ namespace BotBrain
 	// Put the best gun in hand (rate limited; equipping is done in Apply).
 	inline void MaybeEquip(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action)
 	{
-		if (Obs.bHasGun && !Obs.bHoldingBestGun && Obs.Now >= Brain.NextEquipTime)
+		const bool bFollowUp = Obs.Now < Brain.FollowUpUntil && Obs.BestSprayGunDef && Obs.bHeldShotgun;
+
+		if (Brain.RocketFireAt > 0.0f)
+			return;
+
+		if (Obs.bHasGun && !Obs.bHoldingBestGun && (Obs.Now >= Brain.NextEquipTime || bFollowUp))
 		{
 			UObject* Def = Obs.BestGunDef;
 			FGuid Guid = Obs.BestGunGuid;
 
-			// switch to the gun that actually wins at this distance (real shotgun falloff above)
+			// switch to the gun that actually wins at this distance (real shotgun falloff above); right after a shotgun hit on a weak enemy, the faster gun
 			if (Obs.bHasEnemy)
 			{
-				if (Obs.EnemyDist < 900.0f && Obs.BestCloseGunDef) { Def = Obs.BestCloseGunDef; Guid = Obs.BestCloseGunGuid; }
+				if (bFollowUp)
+				{
+					Def = Obs.BestSprayGunDef;
+					Guid = Obs.BestSprayGunGuid;
+					static int Logged = 0;
+
+					if (++Logged <= 25)
+						LOG_INFO(LogBots, "BotFollowUp: shotgun hit left the enemy on {:.0f}: swaps to the faster gun to finish ({:.0f}u)", Obs.EnemyHealth + Obs.EnemyShield, Obs.EnemyDist);
+				}
+				else if (Obs.EnemyDist < (Obs.Now < Brain.PushUntil ? 1800.0f : 900.0f) && Obs.BestCloseGunDef) { Def = Obs.BestCloseGunDef; Guid = Obs.BestCloseGunGuid; }
 				else if (Obs.BestLongGunDef) { Def = Obs.BestLongGunDef; Guid = Obs.BestLongGunGuid; }
 			}
 
@@ -8015,6 +9056,43 @@ namespace BotBrain
 			Action.EquipDef = Def;
 			Action.EquipGuid = Guid;
 		}
+	}
+
+	// Many players run about with the pickaxe out while nothing is going on, and take the gun out the moment something is.
+	inline bool MaybeRunWithPickaxe(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action)
+	{
+		if (BotOff(4096) || !Brain.PickaxeDef)
+			return false;
+
+		if (Brain.PickaxeRunner < 0)
+			Brain.PickaxeRunner = RandRange(0.0f, 1.0f) < 0.6f ? 1 : 0;
+
+		if (!Brain.PickaxeRunner || Obs.bHasEnemy || Obs.Now - Brain.EnemyLastSeen < 12.0f || Obs.Now - Brain.HurtAt < 12.0f || Obs.Now - Brain.ShotAtAt < 12.0f
+			|| (Obs.bHeardSound && Obs.bHeardLoud && Obs.Now - Obs.SoundTime < 8.0f)
+			|| !Brain.bHasTarget || Dist2D(Obs.Pos, Brain.Target) < 1200.0f)
+			return false;
+
+		if (Obs.bHoldingGun && Obs.Now >= Brain.NextPickaxeAt)
+		{
+			Brain.NextPickaxeAt = Obs.Now + RandRange(6.0f, 14.0f); // not flicking to and fro
+			Action.bEquip = true;
+			Action.EquipDef = Brain.PickaxeDef;
+			Action.EquipGuid = Brain.PickaxeGuid;
+			return true;
+		}
+
+		return !Obs.bHoldingGun; // already out: keep it
+	}
+
+	// Both with nothing but a pickaxe: a player goes looting, not brawling, unless the other is right there or has started on them
+	// (27 of the 57 unarmed bots that died in the match of 2026-12-13 died to a pickaxe).
+	inline bool LeaveUnarmed(const BotBrainState& Brain, const BotObservation& Obs)
+	{
+		// Already fighting, it sees it through: a pickaxe duel swings out past 3 m and back, and the single 2.2 m line made bots drop the fight and
+		// take it up again about once a second (the user's match of 2026-12-13: 90 of 299 fights lasted a second or less).
+		const bool bAlready = !BotOff(32768) && Brain.State == EBotBrainState::Engage;
+		return !BotOff(16384) && !Obs.bHasGun && Obs.bHasEnemy && Obs.EnemyWeaponScore <= 0 && Obs.EnemyDist > (bAlready ? 900.0f : (BotOff(32768) ? 220.0f : 350.0f))
+			&& Obs.Now - Brain.HurtAt > (bAlready ? 8.0f : 4.0f);
 	}
 
 	inline bool ShouldFlee(BotBrainState& Brain, const BotObservation& Obs);
@@ -8028,6 +9106,10 @@ namespace BotBrain
 		// only the fighters go looking for a fight, and only once they are kitted out; the rest meet people by chance or when the storm pushes everybody together
 		if (Obs.Governor < 0.5f && !Brain.bStrong)
 			return false;
+
+		// well behind the pace (too many left for this point of the match): anybody armed and a few minutes in goes looking
+		if (!BotOff(256) && Obs.Governor >= 0.9f && Obs.bHasGun && OnGround > 240.0f)
+			return true;
 
 		if (Brain.Aggression < 0.3f)
 			return OnGround > 420.0f && Obs.bHasGun;
@@ -8048,7 +9130,7 @@ namespace BotBrain
 
 		for (auto& Other : gPawns)
 		{
-			if (!Other.Pawn || Other.Team == Obs.SelfTeam || (Other.bIsBot && !bBotsFightBots) || Other.Health <= 0.0f)
+			if (!Other.Pawn || Other.Team == Obs.SelfTeam || (Other.bIsBot && !bBotsFightBots) || (gBotWatch && !Other.bIsBot) || Other.Health <= 0.0f)
 				continue;
 
 			const float Distance = Dist2D(Obs.Pos, Other.Pos);
@@ -8078,6 +9160,18 @@ namespace BotBrain
 	// Heads for a building piece to smash it with the pickaxe (the Harvest target handles walking up and swinging).
 	inline void BeginBreak(BotBrainState& Brain, const BotObservation& Obs, AActor* Piece, int Id, const char* Why)
 	{
+		// a piece the pickaxe cannot hurt is not swung at (the caller carries on as if the break had failed)
+		if (!PickaxeCanDamage(Piece))
+		{
+			Brain.SkipHarvest.push_back((void*)Piece);
+			static int Refused = 0;
+
+			if (++Refused <= 20)
+				LOG_INFO(LogBots, "BotBreak #{} leaves {} alone: the game says a pickaxe does nothing to it ({})", Id, Piece->GetName(), Why);
+
+			return;
+		}
+
 		const FVector At = Piece->GetActorLocation();
 		const float Dist = (std::max)(Dist2D(Obs.Pos, At), 1.0f);
 		const float Reach = (std::min)(Dist, 170.0f);
@@ -8100,8 +9194,46 @@ namespace BotBrain
 			LOG_INFO(LogBots, "BotBreak #{} smashes {} ({})", Id, Piece->GetName(), Why);
 	}
 
+	inline bool ActorBounds(AActor* Actor, FVector& Origin, FVector& Extent);
+	inline AActor* EditPiece(BotBrainState& Brain, AActor* Piece, UClass* NewClass, int Id);
+	inline bool OpenDoor(AActor* Door);
+	inline UClass* EditShapeOf(AActor* Piece, int Shape);
+	inline bool IsPieceKind(UClass* Class, int Kind);
+	inline float GridBaseZ(float FeetZ);
+	inline void StartRampPlan(BotBrainState& Brain, const BotObservation& Obs, float DirX, float DirY, int Count, int StartTiles, float BaseZ, bool bWalls, const char* Why, int Id);
+
 	// How many sides of the bot are closed by pieces it built itself (0-4). A single leftover wall
 	// is not a box: it must not keep a bot marked "boxed in" for the rest of the match.
+	// The storm is here or it is time to set off for the next circle: no time to sit in a box.
+	inline bool MustMove(const BotBrainState& Brain, const BotObservation& Obs)
+	{
+		if (BotOff(8192) || !Obs.bZoneKnown)
+			return false;
+
+		if (Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius - 600.0f)
+			return true;
+
+		// (RotateAt counts only once it has been worked out for this circle)
+		return Obs.bNextZoneKnown && std::fabs(Brain.SeenNextRadius - Obs.NextZoneRadius) <= 1.0f && Obs.Now >= Brain.RotateAt
+			&& Dist2D(Obs.Pos, Obs.NextZoneCenter) > Obs.NextZoneRadius;
+	}
+
+	// Ground at four points a step away, at about the same height: somewhere safe to put a bot down.
+	inline bool SolidGround(const BotObservation& Obs, float X, float Y, float Z)
+	{
+		for (int i = 0; i < 4; ++i)
+		{
+			const float Px = X + (i == 0 ? 90.0f : (i == 1 ? -90.0f : 0.0f)), Py = Y + (i == 2 ? 90.0f : (i == 3 ? -90.0f : 0.0f));
+			FVector Hit{};
+
+			if (!TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, FVector{ Px, Py, Z + 150.0f }, FVector{ Px, Py, Z - 150.0f }, nullptr, nullptr, nullptr, &Hit)
+				|| std::fabs(Hit.Z - Z) > 80.0f)
+				return false;
+		}
+
+		return true;
+	}
+
 	inline int BoxSidesClosed(BotBrainState& Brain, const BotObservation& Obs)
 	{
 		bool Sides[4] = {};
@@ -8109,6 +9241,10 @@ namespace BotBrain
 		for (auto Piece : Brain.BuiltPieces)
 		{
 			if (!PieceAlive(Piece))
+				continue;
+
+			// a wall it edited into a door is a way out, not a side of the box
+			if ((void*)Piece == Brain.ExitDoor || IsPieceKind(Piece->ClassPrivate, 4))
 				continue;
 
 			const FVector At = Piece->GetActorLocation();
@@ -8130,11 +9266,150 @@ namespace BotBrain
 		return Closed;
 	}
 
-	// Boxed in by its own walls: cut a way out towards the zone if outside it, else towards the enemy.
+	// Walled in for real: all four ways along the grid are blocked within a step or so at knee height, at least one of them by a wall of its own
+	// (the one it can edit). Needed because a bot ends up inside its own walls without ever "boxing up" (a ramp push, retreat walls, a panic wall
+	// next to an old one) and those never counted as a box, so nothing got it out when the storm came (the user, 2026-12-10: "they tend to die to
+	// storm by boxing themselves in then not thinking to edit a door or build stairs").
+	inline bool WalledInByOwn(BotBrainState& Brain, const BotObservation& Obs)
+	{
+		const float FeetZ = Obs.Pos.Z - 88.0f;
+		int Blocked = 0, Own = 0;
+
+		for (int Side = 0; Side < 4; ++Side)
+		{
+			const float Dx = Side == 0 ? 1.0f : (Side == 2 ? -1.0f : 0.0f), Dy = Side == 1 ? 1.0f : (Side == 3 ? -1.0f : 0.0f);
+			UObject* Hit = nullptr;
+
+			if (!TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, FVector{ Obs.Pos.X, Obs.Pos.Y, FeetZ + 60.0f }, FVector{ Obs.Pos.X + Dx * 420.0f, Obs.Pos.Y + Dy * 420.0f, FeetZ + 60.0f }, nullptr, nullptr, &Hit))
+				return false; // a way out on this side: walking will find it
+
+			++Blocked;
+
+			if (Hit && std::find(Brain.BuiltPieces.begin(), Brain.BuiltPieces.end(), (AActor*)Hit) != Brain.BuiltPieces.end())
+				++Own;
+		}
+
+		return Blocked == 4 && Own >= 1;
+	}
+
+	// Out of its own box through a door: the wall of its own nearest the way it wants to go (the circle, else its enemy) is edited into a door,
+	// the door is opened and the bot walks through. The edit is the game's (EditPiece: ReplaceBuildingActor, as a player's edit) and keeps the material.
+	inline bool TryExitDoor(BotBrainState& Brain, const BotObservation& Obs, const FVector& Want, bool bWant, bool bStorm, int Id)
+	{
+		const float FeetZ = Obs.Pos.Z - 88.0f;
+		AActor* Best = nullptr;
+		float BestScore = 1e9f;
+
+		for (auto Piece : Brain.BuiltPieces)
+		{
+			if (!PieceAlive(Piece) || !IsPieceKind(Piece->ClassPrivate, 0))
+				continue;
+
+			const FVector At = Piece->GetActorLocation();
+			const float Dist = Dist2D(Obs.Pos, At);
+
+			if (Dist < 100.0f || Dist > 420.0f)
+				continue;
+
+			// a wall the bot stands next to, not one a storey up or down
+			FVector Origin{}, Extent{};
+
+			if (ActorBounds(Piece, Origin, Extent) && (Origin.Z - Extent.Z > FeetZ + 120.0f || Origin.Z + Extent.Z < FeetZ + 150.0f))
+				continue;
+
+			float Score = Dist;
+
+			if (bWant)
+			{
+				const float Wx = Want.X - Obs.Pos.X, Wy = Want.Y - Obs.Pos.Y;
+				const float Wl = (std::max)(std::sqrt(Wx * Wx + Wy * Wy), 1.0f);
+				Score -= 400.0f * (((At.X - Obs.Pos.X) * Wx + (At.Y - Obs.Pos.Y) * Wy) / (Wl * (std::max)(Dist, 1.0f)));
+			}
+
+			if (Score < BestScore)
+			{
+				BestScore = Score;
+				Best = Piece;
+			}
+		}
+
+		if (!Best)
+			return false;
+
+		const FVector At = Best->GetActorLocation();
+		auto Door = EditPiece(Brain, Best, EditShapeOf(Best, 4), Id);
+
+		if (!Door)
+			return false;
+
+		OpenDoor(Door);
+		Brain.ExitDoor = Door;
+
+		// through it and a few steps on
+		const float Dx = At.X - Obs.Pos.X, Dy = At.Y - Obs.Pos.Y;
+		const float L = (std::max)(std::sqrt(Dx * Dx + Dy * Dy), 1.0f);
+		Brain.Target = FVector{ At.X + Dx / L * 450.0f, At.Y + Dy / L * 450.0f, Obs.Pos.Z };
+		Brain.bHasTarget = true;
+		Brain.TargetKind = bStorm ? EBotTarget::Storm : EBotTarget::Wander;
+		Brain.TargetPickedAt = Obs.Now;
+		Brain.NavPath.clear();
+		Brain.bNavWanted = false;
+
+		static int Logged = 0;
+
+		if (++Logged <= 40)
+			LOG_INFO(LogBots, "BotExit #{} edits a door into its own wall and walks out{} ({:.0f} health + shield)", Id, bStorm ? " of the storm" : "", Obs.Health + Obs.Shield);
+
+		return true;
+	}
+
+	// No wall it can edit: stairs in its own tile up the way it wants to go, then over the walls (only with open sky above: under its own roof a
+	// ramp leads nowhere).
+	inline bool TryExitStairs(BotBrainState& Brain, const BotObservation& Obs, const FVector& Want, int Id)
+	{
+		if (Obs.BuildMats < 10 || Brain.bRampPlan)
+			return false;
+
+		if (TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, FVector{ Obs.Pos.X, Obs.Pos.Y, Obs.Pos.Z + 60.0f }, FVector{ Obs.Pos.X, Obs.Pos.Y, Obs.Pos.Z + 520.0f }))
+			return false;
+
+		const float FeetZ = Obs.Pos.Z - 88.0f;
+		StartRampPlan(Brain, Obs, Want.X - Obs.Pos.X, Want.Y - Obs.Pos.Y, 1, 0, GridBaseZ(FeetZ), false, "builds stairs out of its own box", Id);
+
+		static int Logged = 0;
+
+		if (++Logged <= 40)
+			LOG_INFO(LogBots, "BotExit #{} builds stairs to climb out of its own box ({:.0f} health + shield)", Id, Obs.Health + Obs.Shield);
+
+		return true;
+	}
+
+	// Boxed in by its own walls: out through a door, up stairs, or (neither possible) cut a way out, towards the zone if outside it, else towards the enemy.
 	inline bool MaybeBreakOut(BotBrainState& Brain, const BotObservation& Obs, int Id)
 	{
+		if (Brain.ExitDoor && (!PieceAlive((AActor*)Brain.ExitDoor) || Dist2D(Obs.Pos, ((AActor*)Brain.ExitDoor)->GetActorLocation()) > 700.0f))
+			Brain.ExitDoor = nullptr;
+
+		// walled in by its own pieces in the storm (or right at its edge) without a deliberate box: treat it as one
 		if (Brain.BoxedAt <= 0.0f)
-			return false;
+		{
+			const bool bStormNear = (Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius - 300.0f) || MustMove(Brain, Obs);
+
+			if (!bStormNear || Obs.MovementMode != 1 || Brain.bRampPlan || Obs.Now < Brain.NextEncloseCheck || Brain.BuiltPieces.empty())
+				return false;
+
+			Brain.NextEncloseCheck = Obs.Now + 1.0f;
+
+			if (!WalledInByOwn(Brain, Obs))
+				return false;
+
+			Brain.BoxedAt = Obs.Now - 1.0f;
+
+			static int Logged = 0;
+
+			if (++Logged <= 40)
+				LOG_INFO(LogBots, "BotExit #{} finds itself walled in by its own pieces at the storm ({:.0f} health + shield)", Id, Obs.Health + Obs.Shield);
+		}
 
 		const int Sides = BoxSidesClosed(Brain, Obs);
 
@@ -8147,7 +9422,7 @@ namespace BotBrain
 
 		AActor* Best = nullptr;
 		float BestScore = 1e9f;
-		const bool bInStorm = Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius;
+		const bool bInStorm = (Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius) || MustMove(Brain, Obs);
 		FVector Want = Obs.Pos;
 		bool bWant = false;
 
@@ -8157,6 +9432,11 @@ namespace BotBrain
 		for (auto Piece : Brain.BuiltPieces)
 		{
 			if (!PieceAlive(Piece))
+				continue;
+
+			// a wall: the roof over its head is often the nearest piece, and cutting that gets it nowhere (the user's match of 2026-12-13:
+			// 27 bots boxed in for over 40 s, 16 of them in the storm)
+			if (!BotOff(8192) && !IsPieceKind(Piece->ClassPrivate, 0))
 				continue;
 
 			const FVector At = Piece->GetActorLocation();
@@ -8190,13 +9470,41 @@ namespace BotBrain
 		if (!BotRules::ShouldBreakOut(Waited, bInStorm, bSeen, Brain.State == EBotBrainState::Engage))
 			return false;
 
+		// Breaking out switches the bot to Ground: in the middle of a fight that dropped the fight. The user's match of 2026-12-11: bot 73 fought them, lost
+		// sight behind walls (303u away, facing them), broke out 1.5 s later and turned its back to pickaxe its own wall ("it just ignored me suddenly").
+		// In a live fight outside the storm the box is where the fight is (window peeks, building, shooting): stay for up to 12 s.
+		const bool bLiveFight = (Brain.State == EBotBrainState::Engage || Brain.State == EBotBrainState::Retreat) && !bInStorm
+			&& (Obs.Now - Brain.EnemyLastSeen < 10.0f || Obs.Now - (std::max)(Brain.HurtAt, Brain.ShotAtAt) < 8.0f);
+
+		if (bLiveFight && Waited < 12.0f)
+			return false;
+
 		// A "pause" from boxing or healing must not postpone the exit forever: taking another hit
 		// re-arms it in DecideHitReaction, and that used to keep the bot pacing in its box.
 		if (Obs.Now < Brain.PauseUntil && Waited < 4.0f)
 			return false;
 
+		// a player edits a door and walks out (instant); with no wall to edit, stairs up and over; the pickaxe is the last resort (a wooden wall takes
+		// several seconds of swinging, which in the storm is what killed them).
+		// Only transition to Ground once an exit action is actually viable so we don't drop Engage/Retreat/Heal with no exit.
+		const FVector Way = bWant ? Want : Best->GetActorLocation();
+
+		if (TryExitDoor(Brain, Obs, Way, true, bInStorm, Id) || (bInStorm && TryExitStairs(Brain, Obs, Way, Id)))
+		{
+			if (Brain.State != EBotBrainState::Ground)
+			{
+				// Keep the ramp plan if TryExitStairs armed it; otherwise transition cleanly to Ground.
+				if (!Brain.bRampPlan)
+					SetState(Brain, EBotBrainState::Ground, Obs.Now, Id);
+			}
+			Brain.BoxedAt = 0.0f;
+			return true;
+		}
+
+		if (!PickaxeCanDamage(Best))
+			return false;
+
 		// SetState clears the goal, so it has to run BEFORE BeginBreak arms the harvest goal.
-		// In the old order the break order was wiped on the next line and the bot walked in circles.
 		SetState(Brain, EBotBrainState::Ground, Obs.Now, Id);
 		BeginBreak(Brain, Obs, Best, Id, bInStorm ? "boxed in, storm" : "boxed in");
 		Brain.BoxedAt = 0.0f; // one exit per box; the harvest goal now owns the break
@@ -8256,6 +9564,9 @@ namespace BotBrain
 	inline void ReturnFireWhileMoving(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action);
 	inline void DecideRetreat(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action, int Id);
 	inline void DecideHeal(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action, int Id);
+	inline bool WantsBoxRoof(const BotObservation& Obs);
+	inline float PeekSide(BotBrainState& Brain, const BotObservation& Obs);
+	inline float PitchToBuild(const FVector& Eye, const FVector& Spot);
 	inline bool TryClimbPlan(BotBrainState& Brain, const BotObservation& Obs, const FVector& Goal, const char* Why, int Id);
 	inline void StartRampPlan(BotBrainState& Brain, const BotObservation& Obs, float DirX, float DirY, int Count, int StartTiles, float BaseZ, bool bWalls, const char* Why, int Id);
 	inline FVector PickWanderPoint(const FVector& Around, float Radius);
@@ -8277,6 +9588,135 @@ namespace BotBrain
 		float MaxRise = 0.0f, MaxDrop = 0.0f;
 		int Tried = 0, Walled = 0, Short = 0;
 	};
+
+	inline bool TryClimbPlan(BotBrainState& Brain, const BotObservation& Obs, const FVector& Goal, const char* Why, int Id);
+
+	// The first breakable thing between the bot and Goal (a wall, a railing, a fence), looked for along the goal's bearing and the two grid axes nearest it.
+	inline AActor* BreakableToward(BotBrainState& Brain, const BotObservation& Obs, const FVector& Goal)
+	{
+		const float Gx = Goal.X - Obs.Pos.X, Gy = Goal.Y - Obs.Pos.Y;
+		const float Gl = (std::max)(std::sqrt(Gx * Gx + Gy * Gy), 1.0f);
+		const float Dirs[3][2] = { { Gx / Gl, Gy / Gl }, { Gx >= 0.0f ? 1.0f : -1.0f, 0.0f }, { 0.0f, Gy >= 0.0f ? 1.0f : -1.0f } };
+
+		for (const auto& D : Dirs)
+		{
+			for (float Up : { 30.0f, -40.0f })
+			{
+				UObject* Hit = nullptr;
+				const FVector From{ Obs.Pos.X, Obs.Pos.Y, Obs.Pos.Z + Up };
+				const FVector To{ Obs.Pos.X + D[0] * 320.0f, Obs.Pos.Y + D[1] * 320.0f, Obs.Pos.Z + Up };
+
+				if (TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, From, To, nullptr, nullptr, &Hit) && Hit && IsBreakableBlocker(Brain, Hit))
+					return (AActor*)Hit;
+			}
+		}
+
+		return nullptr;
+	}
+
+	// Stuck in one spot again and again (or no way out on foot): a player stops, looks round and up, and then either pickaxes through, builds stairs, or (most
+	// often, and always when short of materials) harvests something first and then builds the stairs. Rolled per bot so they do not all do the same thing
+	// (the user, 2026-12-11: "when they start running in circles we should have them look up and around... have it roll for what it decides to do").
+	inline void StartStuckLook(BotBrainState& Brain, const BotObservation& Obs, const char* Why, int Id)
+	{
+		if (Obs.MovementMode != 1 || Brain.LookAroundUntil > Obs.Now || Brain.bRampPlan || Brain.bBreaking)
+			return;
+
+		Brain.StuckStreak = 0;
+		Brain.StuckGoal = Brain.bHasTarget ? Brain.Target : (Obs.bZoneKnown ? Obs.ZoneCenter : Obs.Pos);
+		Brain.LookAroundStart = Obs.Now;
+		Brain.LookAroundUntil = Obs.Now + RandRange(0.9f, 1.6f);
+		Brain.LookAroundYaw0 = Brain.AimYaw;
+
+		const float Roll = RandRange(0.0f, 1.0f);
+
+		if (Obs.BuildMats >= 30)
+			Brain.StuckChoice = Roll < 0.25f ? 1 : (Roll < 0.6f ? 2 : 3);   // pickaxe 25%, stairs 35%, harvest then stairs 40%
+		else
+			Brain.StuckChoice = Roll < 0.35f ? 1 : 3;                       // no materials for stairs yet: pickaxe 35%, harvest then stairs 65%
+
+		static int Logged = 0;
+
+		if (++Logged <= 40)
+			LOG_INFO(LogBots, "BotStuck #{} ({}) stops and looks round, then {} ({} materials)", Id, Why,
+				Brain.StuckChoice == 1 ? "pickaxes its way out" : (Brain.StuckChoice == 2 ? "builds stairs" : "harvests and builds stairs"), Obs.BuildMats);
+	}
+
+	inline bool StuckStairs(BotBrainState& Brain, const BotObservation& Obs, int Id)
+	{
+		return TryClimbPlan(Brain, Obs, Brain.StuckGoal, "stuck: stairs out", Id) || TryExitStairs(Brain, Obs, Brain.StuckGoal, Id);
+	}
+
+	// Runs at the top of DecideWalking. True while it owns the decision (the look round).
+	inline bool StepStuckLook(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action, int Id)
+	{
+		// harvest-then-stairs: the harvest is done (or enough came in) -> the stairs
+		if (Brain.StairsAfterUntil > 0.0f)
+		{
+			if (Obs.Now > Brain.StairsAfterUntil)
+				Brain.StairsAfterUntil = 0.0f;
+			else if (!Brain.bBreaking && Obs.BuildMats >= 30)
+			{
+				Brain.StairsAfterUntil = 0.0f;
+				StuckStairs(Brain, Obs, Id);
+			}
+		}
+
+		if (Brain.LookAroundUntil <= 0.0f)
+			return false;
+
+		if ((Obs.bHasEnemy && Obs.bEnemyVisible) || Obs.Now - Brain.LookAroundUntil > 2.0f) // (a fight in between: that look is stale)
+		{
+			Brain.LookAroundUntil = 0.0f; // somebody to deal with first
+			return false;
+		}
+
+		if (Obs.Now < Brain.LookAroundUntil)
+		{
+			// a sweep to one side and the other, looking up over the obstacle in the middle of it
+			const float T = (Obs.Now - Brain.LookAroundStart) / (std::max)(Brain.LookAroundUntil - Brain.LookAroundStart, 0.1f);
+			Action.bStop = true;
+			Action.bFace = true;
+			Action.Yaw = NormalizeAngle(Brain.LookAroundYaw0 + 75.0f * std::sin(T * 6.2831853f));
+			Action.bSetPitch = true;
+			Action.Pitch = 30.0f * std::sin(T * 3.1415927f);
+			return true;
+		}
+
+		Brain.LookAroundUntil = 0.0f;
+		Action.bSetPitch = true;
+		Action.Pitch = 0.0f;
+		AActor* Through = BreakableToward(Brain, Obs, Brain.StuckGoal);
+		const int Choice = Brain.StuckChoice;
+		Brain.StuckChoice = 0;
+
+		if (Choice == 2 && StuckStairs(Brain, Obs, Id))
+			return false;
+
+		if (Choice == 3)
+		{
+			if (Obs.BuildMats >= 30 && StuckStairs(Brain, Obs, Id))
+				return false;
+
+			// harvest first: what is in the way if it gives materials, else the nearest prop
+			AActor* Prop = Through ? Through : (AActor*)FindHarvestable(Brain, Obs.Pos, 1200.0f);
+
+			if (Prop)
+			{
+				BeginBreak(Brain, Obs, Prop, Id, "stuck: harvests for stairs");
+				Brain.StairsAfterUntil = Obs.Now + 20.0f;
+				return false;
+			}
+		}
+
+		// pickaxe out (chosen, or the fallback when the other choice could not be made)
+		if (Through)
+			BeginBreak(Brain, Obs, Through, Id, "stuck: pickaxes its way out");
+		else if (Choice != 2)
+			StuckStairs(Brain, Obs, Id);
+
+		return false;
+	}
 
 	inline EscapePlan SolveEscape(const FVector& Pos, float Gx, float Gy, AActor* Self, AActor* Weapon, const std::vector<float>& BadHeadings)
 	{
@@ -8406,7 +9846,21 @@ namespace BotBrain
 			const float Along = (Obs.Pos.X - Brain.StrugglePos.X) * Brain.EscapeDir.X + (Obs.Pos.Y - Brain.StrugglePos.Y) * Brain.EscapeDir.Y;
 			LOG_INFO(LogBots, "BotStruggleResult #{} {} 6s after the plan: moved {:.0f} from ({:.0f}, {:.0f}, {:.0f}); {:.0f} along the plan's heading of {:.0f}u reach, first obstacle at {:.0f}, {} jump(s) made, height now {:+.0f}", Id, bFreed ? "got free" : "is STILL STUCK", Dist2D(Obs.Pos, Brain.StrugglePos), Brain.StrugglePos.X, Brain.StrugglePos.Y, Brain.StrugglePos.Z, Along, Brain.EscapeReach, Brain.EscapeFace0, Brain.EscapeJumps, Obs.Pos.Z - Brain.StrugglePos.Z);
 			if (!bFreed)
+			{
 				Brain.BadEscapes.push_back({ Brain.StrugglePos, std::atan2(Brain.EscapeDir.Y, Brain.EscapeDir.X) * RadToDeg, Obs.Now });
+
+				// the second failed plan in the same few hundred units within 45 s: it is going round in circles. Stop, look, and pick a way out.
+				if (Dist2D(Obs.Pos, Brain.StuckStreakPos) < 900.0f && Obs.Now - Brain.StuckStreakAt < 45.0f)
+					++Brain.StuckStreak;
+				else
+					Brain.StuckStreak = 1;
+
+				Brain.StuckStreakPos = Obs.Pos;
+				Brain.StuckStreakAt = Obs.Now;
+
+				if (Brain.StuckStreak >= 2)
+					StartStuckLook(Brain, Obs, "circling", Id);
+			}
 
 			Brain.StruggleAt = 0.0f;
 		}
@@ -8458,10 +9912,8 @@ namespace BotBrain
 			LOG_INFO(LogBots, "BotStruggle #{} ({}) at ({:.0f}, {:.0f}, {:.0f}) goal {:.0f}u away kind {} blockedEvents {}: NO way out found ({} directions tried, {} walled in within 3 steps, {} too short)", Id, bBlocked ? "blocked" : "no progress", Obs.Pos.X, Obs.Pos.Y, Obs.Pos.Z, GLen, (int)Brain.TargetKind, Brain.BlockedEvents, Plan.Tried, Plan.Walled, Plan.Short);
 			Brain.DropRelaxUntil = Obs.Now + 20.0f;
 
-			// walled in on foot: build a way up and out towards the goal
-			if (Obs.WoodCount >= 20)
-				TryClimbPlan(Brain, Obs, Goal, "builds its way out of a pocket", Id);
-
+			// walled in on foot: look round, then pickaxe, stairs, or harvest-then-stairs out (rolled, see StartStuckLook)
+			StartStuckLook(Brain, Obs, "no way out on foot", Id);
 			return;
 		}
 
@@ -8567,6 +10019,10 @@ namespace BotBrain
 								if (TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, FVector{ X, Y, Ground.Z + 20.0f }, FVector{ X, Y, Ground.Z + 220.0f }))
 									continue;
 
+								// solid and level all round: a spot on a canopy, an edge or a crack dropped bots through the map
+								if (!BotOff(32768) && !SolidGround(Obs, X, Y, Ground.Z))
+									continue;
+
 								const float Gain = ToCentre - Dist2D(FVector{ X, Y, 0.0f }, Obs.ZoneCenter); // how much closer to the circle's centre than here
 								const float Score = Gain - (FeetZ - Ground.Z > 800.0f ? (FeetZ - Ground.Z) * 0.5f : 0.0f) + RandRange(0.0f, 300.0f);
 
@@ -8616,7 +10072,7 @@ namespace BotBrain
 		const float Stuck = Obs.Now - Brain.StuckSince;
 		// in the storm every second of waiting costs health, so the ladder runs much faster there
 		const bool bStorm = Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius;
-		const float Pace = bStorm ? 0.4f : 1.0f;
+		const float Pace = bStorm ? (Obs.ZoneRadius > 25000.0f ? 0.4f : 0.22f) : 1.0f; // in a small, hard-hitting storm: put down after ~22 s, not 40 (the user's match: 13 storm deaths after "boxed in for 40s")
 		const int Wanted = Stuck >= 100.0f * Pace ? 3 : (Stuck >= 65.0f * Pace ? 2 : (Stuck >= 35.0f * Pace ? 1 : 0));
 
 		if (Wanted <= Brain.StuckStage || (Wanted >= 3 && Obs.Now < Brain.NextWarpTry))
@@ -9018,12 +10474,27 @@ namespace BotBrain
 		if (Obs.MovementMode != 1)
 			return; // not on the ground yet, let physics settle
 
+		// SearchChest found the chest right under its feet behind a breakable roof or floor: smash through (the chest stays on the list, so it is picked
+		// again from the room below)
+		if (Brain.ChestFloorPiece)
+		{
+			AActor* Floor = Brain.ChestFloorPiece;
+			Brain.ChestFloorPiece = nullptr;
+
+			if (Obs.Now - Brain.ChestFloorAt < 2.0f && !Brain.bBreaking && !(Obs.bHasEnemy && Obs.bEnemyVisible) && PickaxeCanDamage(Floor))
+				BeginBreak(Brain, Obs, Floor, Id, "the floor over a chest");
+		}
+
+		// stuck in circles: the look round and the rolled way out
+		if (StepStuckLook(Brain, Obs, Action, Id))
+			return;
+
 		const bool bHarvesting = Brain.bHasTarget && Brain.TargetKind == EBotTarget::Harvest && Dist2D(Obs.Pos, Brain.Target) < 320.0f;
 
 		// An enemy in sight and close: the gun comes back out even mid-swing (the harvest goal was keeping the pickaxe in hand).
 		const bool bEnemyNear = Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist < 900.0f;
 
-		if (!bWarmup && (!bHarvesting || bEnemyNear))
+		if (!bWarmup && (!bHarvesting || bEnemyNear) && !MaybeRunWithPickaxe(Brain, Obs, Action))
 			MaybeEquip(Brain, Obs, Action);
 
 		// Got a kill: now and then the winner dances on the spot, the way players did (the showier bots more often, and only when nothing else is going on:
@@ -9066,7 +10537,7 @@ namespace BotBrain
 
 		// Held up for a while on the way to somewhere higher (a cliff, a steep hill, a ledge): ramp up it before the struggle solver starts
 		// looking for ways round. TryClimbPlan only builds when it sees ground well above the feet just ahead.
-		if (!bWarmup && !bHarvesting && Brain.bHasTarget && !Brain.bRampPlan && Obs.WoodCount >= 20 && Obs.Now >= Brain.NextRampPlan
+		if (!bWarmup && !bHarvesting && Brain.bHasTarget && !Brain.bRampPlan && Obs.BuildMats >= 20 && Obs.Now >= Brain.NextRampPlan
 			&& (Brain.Target.Z - Obs.Pos.Z > 250.0f || Brain.TargetKind == EBotTarget::Storm) && Dist2D(Brain.Target, Obs.Pos) < 9000.0f
 			&& ((Brain.StruggleRefTime > 0.0f && Obs.Now - Brain.StruggleRefTime >= 6.0f) || Brain.BlockedEvents >= 2 || Obs.bTerrainRise))
 		{
@@ -9074,11 +10545,14 @@ namespace BotBrain
 				return;
 		}
 
-		if (!bHarvesting && gUnstick)
+		if (!bHarvesting && gUnstick && !Brain.bRampPlan)
 		{
-			StruggleCheck(Brain, Obs, Action, bWarmup, Id);
-			MaybeUnstick(Brain, Obs, Action, bWarmup, Id);
+			// Run RoofCheck before StruggleCheck so StruggleCheck's EscapeUntil doesn't suppress roof exits.
 			RoofCheck(Brain, Obs, Action, bWarmup, Id);
+			if (Obs.Now >= Brain.EscapeUntil)
+				StruggleCheck(Brain, Obs, Action, bWarmup, Id);
+			if (Obs.Now >= Brain.EscapeUntil)
+				MaybeUnstick(Brain, Obs, Action, bWarmup, Id);
 		}
 
 		// Watchdog: a bot that has not moved for ~6 seconds although nothing is holding it is stuck, whatever the reason.
@@ -9093,7 +10567,7 @@ namespace BotBrain
 			Brain.WatchPos = Obs.Pos;
 			Brain.WatchTime = Obs.Now;
 
-			if (Brain.IdleChecks >= 2 && !bHarvesting)
+			if (Brain.IdleChecks >= 2 && !bHarvesting && !Brain.bRampPlan && Obs.Now >= Brain.EscapeUntil)
 			{
 				++Brain.WatchdogResets;
 
@@ -9113,10 +10587,10 @@ namespace BotBrain
 					Brain.VisitedChests.push_back(Brain.Target);
 					NoteChestFail(Brain.Target);
 				}
-					if (Brain.TargetKind == EBotTarget::Pickup) Brain.BadPickups.push_back({ Brain.TargetPickup, Obs.Now + 300.0f });
+				if (Brain.bHasTarget && Brain.TargetKind == EBotTarget::Pickup)
+					Brain.BadPickups.push_back({ Brain.TargetPickup, Obs.Now + 300.0f });
 
-				Brain.bHasTarget = false;
-				Brain.TargetKind = EBotTarget::None;
+				ClearGoal(Brain);
 				Brain.BlockedAccum = 0.0f;
 				Brain.IdleChecks = 0;
 
@@ -9140,7 +10614,7 @@ namespace BotBrain
 		// The pacing detector below looks at 8 s; this catches the bot that walks a large circle for
 		// 30 s and arrives back where it started. Only real displacement fills LoopTravel, so asking
 		// for another path cannot hide the loop.
-		if (!bWarmup && !bHarvesting && Brain.PauseUntil <= Obs.Now)
+		if (!bWarmup && !bHarvesting && !Brain.bRampPlan && Brain.PauseUntil <= Obs.Now && Obs.Now >= Brain.EscapeUntil)
 		{
 			if (Brain.LoopTravel >= Brain.LoopNextPoint)
 			{
@@ -9166,10 +10640,13 @@ namespace BotBrain
 				if (Brain.TargetKind == EBotTarget::Pickup)
 					Brain.BadPickups.push_back({ Brain.TargetPickup, Obs.Now + 300.0f });
 
-				Brain.bHasTarget = false;
-				Brain.TargetKind = EBotTarget::None;
-				Brain.NavPath.clear();
-				Brain.bNavWanted = false;
+				if (Brain.TargetKind == EBotTarget::Storm)
+				{
+					Brain.StormDropAt = Obs.Now;
+					++Brain.StormTries;
+				}
+
+				ClearGoal(Brain);
 				Brain.BlockedAccum = 0.0f;
 				Brain.BlockedEvents = 0;
 
@@ -9187,7 +10664,7 @@ namespace BotBrain
 
 		// Pacing: lots of walking, no progress. The idle watchdog above only catches a bot that stands still; this one catches the bot that
 		// goes back and forth (a slope it cannot climb, a railing, a loop around the same obstacle).
-		if (!bWarmup && !bHarvesting && Brain.PauseUntil <= Obs.Now)
+		if (!bWarmup && !bHarvesting && !Brain.bRampPlan && Brain.PauseUntil <= Obs.Now && Obs.Now >= Brain.EscapeUntil)
 		{
 			if (Brain.PaceRefTime <= 0.0f)
 			{
@@ -9225,12 +10702,16 @@ namespace BotBrain
 						Brain.VisitedChests.push_back(Brain.Target);
 						NoteChestFail(Brain.Target);
 					}
-						if (Brain.TargetKind == EBotTarget::Pickup) Brain.BadPickups.push_back({ Brain.TargetPickup, Obs.Now + 300.0f });
+					if (Brain.bHasTarget && Brain.TargetKind == EBotTarget::Pickup)
+						Brain.BadPickups.push_back({ Brain.TargetPickup, Obs.Now + 300.0f });
 
-					Brain.bHasTarget = false;
-					Brain.TargetKind = EBotTarget::None;
-					Brain.NavPath.clear();
-					Brain.bNavWanted = false;
+					if (Brain.bHasTarget && Brain.TargetKind == EBotTarget::Storm)
+					{
+						Brain.StormDropAt = Obs.Now;
+						++Brain.StormTries;
+					}
+
+					ClearGoal(Brain);
 					Brain.BlockedEvents = 0;
 					Brain.BlockedAccum = 0.0f;
 
@@ -9332,15 +10813,27 @@ namespace BotBrain
 		// Right after a kill the bot is "threatened" for 8 s, which used to leave the victim's drop on the floor. Loot within a few
 		// steps is fine to grab as long as no enemy is in view at this moment.
 		const bool bAllowPickup = !bThreatened || (Obs.bHasPickup && !Obs.bHasEnemy && Dist2D(Obs.Pos, Obs.PickupPos) < 800.0f)
-			|| (!Obs.bHasGun && Obs.bHasPickup && Dist2D(Obs.Pos, Obs.PickupPos) < 1000.0f);
+			|| (!Obs.bHasGun && Obs.bHasPickup && Dist2D(Obs.Pos, Obs.PickupPos) < ((!BotOff(16384) && Obs.bPickupIsGun) ? 2500.0f : 1000.0f));
 
 		// a better gun lying around outranks a chest or wandering
-		if (!bWarmup && Obs.bHasPickup && bAllowPickup && Brain.TargetKind != EBotTarget::Storm && !(Brain.TargetKind == EBotTarget::Pickup && Brain.TargetPickup == Obs.PickupPtr))
+		// ammo, materials and traps do not break off a walk to something else unless they are right there (iter40: taking them as goals doubled the goal churn on
+		// the farming goal: THRASH 120 -> 196)
+		const bool bSmallLoot = Obs.PickupKind == EBotItemKind::Ammo || Obs.PickupKind == EBotItemKind::Material || Obs.PickupKind == EBotItemKind::Trap;
+		const bool bBusy = Brain.bHasTarget && Brain.TargetKind != EBotTarget::None && Brain.TargetKind != EBotTarget::Wander && Brain.TargetKind != EBotTarget::Poi;
+
+		if (!bWarmup && Obs.bHasPickup && bAllowPickup && Brain.TargetKind != EBotTarget::Storm && !(Brain.TargetKind == EBotTarget::Pickup && Brain.TargetPickup == Obs.PickupPtr)
+			&& !(bSmallLoot && bBusy && Dist2D(Obs.Pos, Obs.PickupPos) > 350.0f)
+			// already walking to one: only something a good deal closer turns it round (re-picking the best one each moment made bots twitch)
+			&& !(!BotOff(32768) && Brain.bHasTarget && Brain.TargetKind == EBotTarget::Pickup && Obs.Now - Brain.TargetPickedAt < 6.0f
+				&& Dist2D(Obs.Pos, Obs.PickupPos) > 0.6f * Dist2D(Obs.Pos, Brain.Target))
+			&& !(!BotOff(64) && Obs.bHasGun && Brain.bFarmActive && Brain.bFarmReached && Brain.TargetKind == EBotTarget::Harvest && Dist2D(Obs.Pos, Obs.PickupPos) > 600.0f))
 		{
+			ClearGoal(Brain);
 			Brain.Target = Obs.PickupPos;
 			Brain.bHasTarget = true;
 			Brain.TargetKind = EBotTarget::Pickup;
 			Brain.TargetPickup = Obs.PickupPtr;
+			Brain.TargetPickupKind = Obs.PickupKind;
 			Brain.TargetPickedAt = Obs.Now;
 		}
 
@@ -9353,32 +10846,48 @@ namespace BotBrain
 			{
 				ChestOutcome("dropped: somebody else opened it first", Brain, Obs.Pos, Obs.Now, Id);
 				MarkChestLooted(Chest);
-				Brain.bHasTarget = false;
-				Brain.TargetKind = EBotTarget::None;
-				Brain.TargetChest = nullptr;
-				Brain.NavPath.clear();
-				Brain.bNavWanted = false;
+				ClearGoal(Brain);
 			}
 		}
 
 		// a pickup target whose item is gone (taken by someone else) is dropped
 		if (Brain.bHasTarget && Brain.TargetKind == EBotTarget::Pickup && (!Obs.bHasPickup || !bAllowPickup))
-			Brain.bHasTarget = false;
+			ClearGoal(Brain);
 
-		// a gunshot or a chest opening nearby: some bots go and have a look (how many depends on the bot's curiosity)
+		// Gunfire within earshot (the user, 2026-12-11: "their hearing also needs to be improved"): every bot turns to look that way and is alert for a few
+		// seconds (wider, quicker looking), whatever its curiosity; only the walk over to see is left to the dice, and for gunfire the dice are loaded.
+		if (!bWarmup && Obs.bHeardSound && Obs.bHeardLoud && Obs.SoundTime > Brain.LastLoudHandled && Dist2D(Obs.Pos, Obs.SoundPos) < 3200.0f)
+		{
+			Brain.LastLoudHandled = Obs.SoundTime;
+			Brain.AlertUntil = (std::max)(Brain.AlertUntil, Obs.Now + 8.0f);
+			Brain.AttnYaw = std::atan2(Obs.SoundPos.Y - Obs.Pos.Y, Obs.SoundPos.X - Obs.Pos.X) * RadToDeg;
+			Brain.AttnUntil = Obs.Now + 0.9f;
+
+			if (Brain.TargetKind != EBotTarget::Storm && !(Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius))
+				Brain.PauseUntil = (std::max)(Brain.PauseUntil, Obs.Now + 0.6f); // stops to listen
+		}
+
+		// a gunshot, close footsteps, or a chest opening nearby: some bots go and have a look.
+		// Allow a loud or very close (< 1400u) sound to preempt a stale distant SoundInterest.
+		const float HeardDist = Obs.bHeardSound ? Dist2D(Obs.Pos, Obs.SoundPos) : 1e9f;
+		const bool bUrgentSound = Obs.bHeardSound && (Obs.bHeardLoud || HeardDist < 1400.0f);
 		if (!bWarmup && Obs.bHeardSound && Obs.SoundTime > Brain.LastSoundHandled
 			&& Brain.TargetKind != EBotTarget::Storm && Brain.TargetKind != EBotTarget::Pickup
-			&& !Brain.SoundInterest.Active(Obs.Now))
+			// short of wood and on its way to (or at) something to chop: only a noise right by it is worth leaving that for
+			&& !(!BotOff(64) && Brain.bFarmActive && Brain.TargetKind == EBotTarget::Harvest && !Brain.bBreaking && Obs.WoodCount < 250 && HeardDist >= 1200.0f)
+			&& !(!BotOff(32768) && Obs.Now - Brain.EnemyLastSeen < 10.0f && HeardDist >= 1200.0f)
+			&& (bUrgentSound || !Brain.SoundInterest.Active(Obs.Now)))
 		{
 			Brain.LastSoundHandled = Obs.SoundTime;
 
-			if (RandRange(0.0f, 1.0f) < Brain.Curiosity)
+			if (RandRange(0.0f, 1.0f) < (Obs.bHeardLoud ? (std::max)(Brain.Curiosity, 0.85f) : (HeardDist < 1200.0f ? (std::max)(Brain.Curiosity, 0.7f) : Brain.Curiosity)))
 			{
-				Brain.Target = FVector{ Obs.SoundPos.X + RandRange(-300.0f, 300.0f), Obs.SoundPos.Y + RandRange(-300.0f, 300.0f), Obs.Pos.Z };
+				ClearGoal(Brain);
+				Brain.Target = FVector{ Obs.SoundPos.X + RandRange(-220.0f, 220.0f), Obs.SoundPos.Y + RandRange(-220.0f, 220.0f), Obs.Pos.Z };
 				Brain.bHasTarget = true;
 				Brain.TargetKind = EBotTarget::Investigate;
 				Brain.TargetPickedAt = Obs.Now;
-				Brain.SoundInterest.Offer(Obs.SoundPos.X, Obs.SoundPos.Y, Obs.Now, 8.0);
+				Brain.SoundInterest.Offer(Obs.SoundPos.X, Obs.SoundPos.Y, Obs.Now, 8.0, bUrgentSound);
 
 				static int Heard = 0;
 
@@ -9437,6 +10946,9 @@ namespace BotBrain
 						LOG_INFO(LogBots, "TM farm_end t={:.1f} bot={} prop={} prop_alive={} reached={} never_got_there={} dist0={:.0f} now_dist={:.0f} secs={:.0f} wood_gain={} wood_now={}", Obs.Now, Id, Brain.FarmPropName, bValid, Brain.bFarmReached, bNeverGotThere, Brain.FarmDist0, Dist2D(Obs.Pos, Brain.Target), Obs.Now - Brain.TargetPickedAt, Gain, Obs.WoodCount);
 				}
 
+				if (Brain.FarmResume == Brain.HarvestActor)
+					Brain.FarmResume = nullptr;
+
 				if (bValid)
 					Brain.SkipHarvest.push_back(Prop); // took too long: leave this one
 
@@ -9454,6 +10966,13 @@ namespace BotBrain
 				SteerDir(Action, Brain.Target.X - Obs.Pos.X, Brain.Target.Y - Obs.Pos.Y, 0.0f);
 				Action.bDriveXY = false;
 				Action.bStop = true;
+
+				if (!Brain.bBreaking && !BotOff(64))
+				{
+					Brain.FarmResume = Brain.HarvestActor;
+					Brain.FarmResumePos = Brain.Target;
+					Brain.FarmResumeUntil = Obs.Now + 30.0f;
+				}
 				Action.bHarvest = true;
 				Brain.bFarmReached = true;
 				return;
@@ -9516,14 +11035,15 @@ namespace BotBrain
 					ChestOutcome(bNearEnough ? "arrived (as near as it could get)" : "arrived", Brain, Obs.Pos, Obs.Now, Id);
 					// Do not cross the chest off until SearchChest actually opens it. A chest behind
 					// a door or on the floor above used to be written off on first arrival.
-					if (Brain.TargetKind == EBotTarget::Pickup) Brain.BadPickups.push_back({ Brain.TargetPickup, Obs.Now + 300.0f });
 					Action.bSearchChest = true;
 					Brain.PauseUntil = Obs.Now + 1.6f; // stand still while the loot drops
 				}
 				else if (Brain.TargetKind == EBotTarget::Pickup)
 				{
 					Action.bPickup = true;
-					Brain.PauseUntil = Obs.Now + 1.5f;
+					// a gun or a heal is looked at and slotted; ammo, materials and traps are scooped up on the move
+					const bool bSmall = Brain.TargetPickupKind == EBotItemKind::Ammo || Brain.TargetPickupKind == EBotItemKind::Material || Brain.TargetPickupKind == EBotItemKind::Trap;
+					Brain.PauseUntil = Obs.Now + (BotOff(4096) ? (bSmall ? 0.25f : 1.5f) : (bSmall ? 0.1f : 0.6f));
 				}
 				else if (Brain.TargetKind == EBotTarget::Investigate)
 				{
@@ -9554,6 +11074,8 @@ namespace BotBrain
 					{
 						BeginBreak(Brain, Obs, (AActor*)Brain.SkybaseSupport, Id, "the lowest support of a skybase");
 						Brain.BreakUntil = Obs.Now + 20.0f;
+						Action.bStop = true;
+						return; // keep the Harvest/break target BeginBreak just installed
 					}
 					else
 					{
@@ -9577,7 +11099,8 @@ namespace BotBrain
 					Brain.VisitedChests.push_back(Brain.Target); // took too long to get there: forget it
 					NoteChestFail(Brain.Target);
 				}
-					if (Brain.TargetKind == EBotTarget::Pickup) Brain.BadPickups.push_back({ Brain.TargetPickup, Obs.Now + 300.0f });
+				if (bStale && Brain.TargetKind == EBotTarget::Pickup)
+					Brain.BadPickups.push_back({ Brain.TargetPickup, Obs.Now + 300.0f });
 
 				Brain.bHasTarget = false;
 				Brain.NavPath.clear();
@@ -9590,6 +11113,9 @@ namespace BotBrain
 		if (!Brain.bHasTarget)
 		{
 			int ChestIndex = bWarmup ? -1 : FindNearestChest(Brain, Obs, Obs.Pos, ChestSearchRadius);
+
+			if (!BotOff(32768) && !bWarmup && ChestIndex == -1 && !Obs.bHasGun)
+				ChestIndex = FindNearestChest(Brain, Obs, Obs.Pos, 15000.0f, true);
 
 			// nothing to go for: say why (how many chests are around, and what rules each of them out)
 			if (!bWarmup && ChestIndex == -1)
@@ -9643,13 +11169,34 @@ namespace BotBrain
 			}
 
 			ABuildingSMActor* Prop = (!bWarmup && !bReady && Obs.WoodCount < FarmWoodTarget && SafeRadius > 0.0f) ? FindHarvestable(Brain, Obs.Pos, 3500.0f, &PropPos, &SafeCenter, SafeRadius) : nullptr;
+			// no gun: look for one, do not chop wood
+			const bool bUnarmedStill = !BotOff(16384) && !Obs.bHasGun && Obs.Now - Brain.FirstGroundTime < 90.0f;
+
+			if (bUnarmedStill)
+				Prop = nullptr;
+
+			// half-chopped and still there: finish it before picking another
+			if (!bUnarmedStill && Brain.FarmResume && !bWarmup && Obs.WoodCount < FarmWoodTarget)
+			{
+				auto Left = (ABuildingSMActor*)Brain.FarmResume;
+
+				if (Obs.Now < Brain.FarmResumeUntil && IsLiveBuilding((AActor*)Left) && !Left->IsDestroyed()
+					&& Dist2D(Obs.Pos, Brain.FarmResumePos) < 1500.0f && Dist2D(Brain.FarmResumePos, SafeCenter) < SafeRadius)
+				{
+					Prop = Left;
+					PropPos = Brain.FarmResumePos;
+				}
+				else
+					Brain.FarmResume = nullptr;
+			}
+
 			FVector HuntPos{};
 			int PoiPick = -1;
 
 			// Farm first: an armed bot with next to no wood and a prop close by swings at it before the next chest. In iter9 half of all fights were gunless and 42% of
 			// the armed ones started with under 20 wood (median 6-12 at the start of a fight), so the build-fight rhythm had nothing to build with; a hundred wood is
 			// about 15 s of swinging, and players do exactly this between chests.
-			const bool bFarmFirst = Prop && Obs.bHasGun && Obs.WoodCount < 120 && Obs.Now - Brain.FirstGroundTime > 40.0f && Dist2D(Obs.Pos, PropPos) < 1500.0f;
+			const bool bFarmFirst = Prop && Obs.bHasGun && Obs.WoodCount < (BotOff(64) ? 120 : 200) && Obs.Now - Brain.FirstGroundTime > 40.0f && Dist2D(Obs.Pos, PropPos) < 1500.0f;
 
 			if (ChestIndex != -1 && !bFarmFirst)
 			{
@@ -9657,6 +11204,16 @@ namespace BotBrain
 				Brain.TargetChest = gChestActors[ChestIndex];
 				Brain.TargetKind = EBotTarget::Chest;
 				Brain.TargetStartDist = Dist2D(Obs.Pos, Brain.Target) + 4.0f * std::fabs(Brain.Target.Z - Obs.Pos.Z);
+
+				if (ChestIndex < (int)gChestBuilding.size())
+				{
+					Brain.Building = gChestBuilding[ChestIndex];
+					Brain.BuildingUntil = Obs.Now + 45.0f;
+					auto& Claim = gBuildingClaims[Brain.Building];
+
+					if (Claim.first == (void*)Obs.SelfPawn || Obs.Now >= Claim.second)
+						Claim = { (void*)Obs.SelfPawn, Obs.Now + 25.0f };
+				}
 				++gChestOutcomes["set off for a chest"];
 			}
 			else if (Prop)
@@ -9778,6 +11335,42 @@ namespace BotBrain
 		MoveToward(Brain, Obs, Action, Brain.Target, Speed, Id);
 	}
 
+	// Shared heal-entry safety check used by Ground, Engage, Retreat, and DecideHeal so
+	// admission and abort thresholds match and cannot ping-pong.
+	inline bool CanStartHeal(const BotBrainState& Brain, const BotObservation& Obs, bool bInCover = false)
+	{
+		if (!Obs.bCanHeal || Obs.Now < Brain.NoHealUntil)
+			return false;
+
+		if (Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius - StormMargin())
+			return false;
+
+		if (Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist < 2500.0f)
+			return false;
+
+		if (Obs.bHasEnemy && Obs.EnemyDist < 3500.0f)
+		{
+			if (!bInCover && Obs.EnemyDist < 1200.0f)
+				return false;
+
+			float Closing = 0.0f;
+
+			if (Obs.EnemyDist > 1.0f)
+			{
+				const float Tx = (Obs.Pos.X - Obs.EnemyPos.X) / Obs.EnemyDist;
+				const float Ty = (Obs.Pos.Y - Obs.EnemyPos.Y) / Obs.EnemyDist;
+				Closing = (std::max)(0.0f, Brain.EnemyVel.X * Tx + Brain.EnemyVel.Y * Ty);
+			}
+
+			const float CoverSlack = bInCover ? 2.5f : 0.0f;
+
+			if (Obs.EnemyDist / (std::max)(550.0f, Closing) + CoverSlack < Obs.HealUseTime + 1.0f)
+				return false;
+		}
+
+		return true;
+	}
+
 	inline void DecideEngage(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action, int Id)
 	{
 		Action.MaxWalkSpeed = SprintSpeed;
@@ -9786,8 +11379,9 @@ namespace BotBrain
 			return;
 
 		// Ambush / sniper watching: patient bots hold a sightline and wait for the enemy to step out instead of running
-		// around in the open. Snipers do it at long range, cautious bots at medium range after losing sight.
-		if (Obs.bHasEnemy && !Obs.bEnemyVisible && Obs.Now - Brain.EnemyLastSeen < 6.0f)
+		// around in the open. Do not freeze here if we need to flee, are deep in the storm, or are not holding a gun.
+		const bool bAmbushOutsideStorm = Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius + 1500.0f;
+		if (Obs.bHasEnemy && !Obs.bEnemyVisible && Obs.Now - Brain.EnemyLastSeen < 6.0f && Obs.bHoldingGun && !bAmbushOutsideStorm && !ShouldFlee(Brain, Obs))
 		{
 			const bool bSniperWatch = Obs.bHeldSniper && Obs.EnemyDist > 1400.0f;
 			const bool bAmbush = Brain.Aggression < RebootConfig::Get().Bots.AmbushBase + 0.25f * Brain.Tempo && Obs.EnemyDist < 1400.0f;
@@ -9939,7 +11533,7 @@ namespace BotBrain
 				auto Piece = (ABuildingSMActor*)Blocker;
 				const bool bPlayerBuilt = Piece->GetName().rfind("PBWA_", 0) == 0;
 
-				if ((bPlayerBuilt || Piece->GetMaxHealth() <= 1500.0f) && Dist2D(Obs.Pos, Piece->GetActorLocation()) < 450.0f && PieceAlive(Piece))
+				if ((bPlayerBuilt || Piece->GetMaxHealth() <= 1500.0f) && Dist2D(Obs.Pos, Piece->GetActorLocation()) < 450.0f && PieceAlive(Piece) && PickaxeCanDamage(Piece))
 				{
 					Brain.HarvestActor = Piece;
 					Brain.FightBreakUntil = Obs.Now + 8.0f;
@@ -9999,7 +11593,7 @@ namespace BotBrain
 			Action.bFace = true;
 			Action.Yaw = Brain.HideYaw;
 
-			if (Obs.bCanHeal && Obs.Health + Obs.Shield < 90.0f)
+			if (Obs.Health + Obs.Shield < 90.0f && CanStartHeal(Brain, Obs, true))
 			{
 				Brain.HideUntil = 0.0f;
 				SetState(Brain, EBotBrainState::Heal, Obs.Now, Id);
@@ -10008,11 +11602,14 @@ namespace BotBrain
 
 			// The window play: the better players do not just sit behind the wall, they edit a window into it, shoot through and close it again
 			// (with a shotgun up close above all). The edit takes them a moment; the unskilled hardly ever try.
+				// Close range only (the user, 2026-12-11: "the window then shotgun edit trick should only be used at close range, that trick is useless at long
+				// range"): a shotgun's pellets are 10/6/3.5 a pellet by 640/1280/1792u, and an enemy further off just shoots back through the window. It was 1300u
+				// with a shotgun in hand and 2500u otherwise; now 800u whatever is in hand.
 			{
 				const float SkillNow = Brain.Skill < 0.0f ? 30.0f : Brain.Skill;
 
 				if (Obs.bHoldingGun && Brain.HideWall && !Brain.bWindowOpen && Brain.WindowAt <= 0.0f && Obs.Now >= Brain.NextWindowPlay && Obs.Now - Brain.EnemyLastSeen < 6.0f
-					&& Dist2D(Obs.Pos, Brain.EnemyLastPos) < (Obs.bHeldShotgun ? 1300.0f : 2500.0f) && Obs.Health + Obs.Shield > 40.0f)
+					&& Dist2D(Obs.Pos, Brain.EnemyLastPos) < 800.0f && Obs.Health + Obs.Shield > 40.0f)
 				{
 					// Fast builders chain peeks every couple of seconds instead of waiting 6-12 s.
 					Brain.NextWindowPlay = Obs.Now + RandRange(2.5f, 5.0f);
@@ -10036,11 +11633,35 @@ namespace BotBrain
 				}
 			}
 
-			// somebody came round the side: fight
-			if (Obs.bEnemyVisible && Obs.EnemyDist < 900.0f)
-				Brain.HideUntil = 0.0f;
+			// somebody came round the side: fight. And a hide the enemy can see into is no hide (the user, 2026-12-11: a bot "hid in stairs I built that I could
+			// easily spot it in", and sat there, because only an enemy within 900u counted): in view for 0.7 s, shot at, or aimed at, and it fights on.
+			if (Obs.bEnemyVisible)
+			{
+				if (Brain.HideSeenSince <= 0.0f)
+					Brain.HideSeenSince = Obs.Now;
+			}
 			else
+			{
+				Brain.HideSeenSince = 0.0f;
+			}
+
+			const float SeenFor = Brain.HideSeenSince > 0.0f ? Obs.Now - Brain.HideSeenSince : 0.0f;
+
+			if (Obs.bEnemyVisible && (Obs.EnemyDist < 900.0f || SeenFor > 0.7f || (Obs.bEnemyAimingAtMe && SeenFor > 0.3f) || Obs.Now - Brain.HurtAt < 1.2f))
+			{
+				Brain.HideUntil = 0.0f;
+				Brain.HideSeenSince = 0.0f;
+				Brain.NoHideUntil = Obs.Now + 8.0f;
+
+				static int Spotted = 0;
+
+				if (++Spotted <= 25)
+					LOG_INFO(LogBots, "BotHide #{} is seen in its hiding place ({:.0f}u away): fights on", Id, Obs.EnemyDist);
+			}
+			else
+			{
 				return;
+			}
 		}
 
 		// shot at from a distance in the open: run to something that hides the bot, then come back to the fight
@@ -10071,7 +11692,7 @@ namespace BotBrain
 
 					++Tries;
 
-					if (TraceBlocked(gNavTracePawn ? gNavTracePawn : nullptr, nullptr, EnemyEye, FVector{ Spot.X, Spot.Y, Spot.Z + 80.0f }))
+					if (CoverHolds(EnemyEye, Obs.EnemyPos, Spot))
 					{
 						const float D = Dist2D(Obs.Pos, Spot);
 
@@ -10109,30 +11730,39 @@ namespace BotBrain
 				return;
 			}
 
+			// the spot was meant to hide it: if the enemy has it in view anyway it is not cover, and the bot carries on the fight instead of waiting there
+			if (Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist < 3500.0f)
+			{
+				Brain.CoverUntil = 0.0f;
+				Brain.NextCoverAt = Obs.Now + 10.0f;
+			}
+			else
+			{
 			// behind cover: catch its breath (heal if it can), then peek again
 			Action.bStop = true;
 			Brain.CoverUntil = (std::min)(Brain.CoverUntil, Obs.Now + 1.5f + RandRange(0.0f, 1.5f));
 
-			if (!Obs.bEnemyVisible && Obs.bCanHeal && Obs.Health + Obs.Shield < 90.0f)
+			if (!Obs.bEnemyVisible && Obs.Health + Obs.Shield < 90.0f && CanStartHeal(Brain, Obs, true))
 			{
 				Brain.CoverUntil = 0.0f;
 				SetState(Brain, EBotBrainState::Heal, Obs.Now, Id);
 			}
 
 			return;
+			}
 		}
 
 		// hurt badly with an enemy in the open: a real player boxes up and heals instead of trading shots
-		if (Obs.Health + Obs.Shield < 55.0f && Obs.WoodCount >= 80 && !(Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius) && Obs.Now >= Brain.NextBoxUp && Obs.bHasEnemy && Obs.EnemyDist > 150.0f && (Obs.bCanHeal || Obs.Health + Obs.Shield < 40.0f)
+		if (Obs.Health + Obs.Shield < (BotOff(8) ? 55.0f : 70.0f) && Obs.BuildMats >= (BotOff(8) ? 80 : 60) && !(Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius) && Obs.Now >= Brain.NextBoxUp && !MustMove(Brain, Obs) && Obs.bHasEnemy && Obs.EnemyDist > 150.0f && (Obs.bCanHeal || Obs.Health + Obs.Shield < 40.0f)
 			&& !Brain.bBreaking && BoxSidesClosed(Brain, Obs) < 2)
 		{
 			Brain.NextBoxUp = Obs.Now + 25.0f;
 			Action.bBoxUp = true;
-			Action.bBoxRoof = Obs.EnemyDist < 3000.0f && Obs.WoodCount >= 90; // close enough to shoot down into an open box
+			Action.bBoxRoof = WantsBoxRoof(Obs);
 			Action.bStop = true;
 			Brain.PauseUntil = Obs.Now + 4.0f;
 
-			if (Obs.bCanHeal)
+			if (CanStartHeal(Brain, Obs, true))
 				SetState(Brain, EBotBrainState::Heal, Obs.Now, Id);
 
 			static int Boxed = 0;
@@ -10147,10 +11777,18 @@ namespace BotBrain
 		const float SinceSeen = Obs.Now - Brain.EnemyLastSeen;
 		// Losing sight for a second is not the end of a duel. Keep the last-known position alive
 		// through a short grace period, longer against a human than against another bot.
-		const bool bLost = !BotRules::KeepFight(Obs.Now - Brain.StateSince, SinceSeen, Obs.Now - Brain.HurtAt, Obs.bEnemyIsHuman)
+		const bool bFightingHuman = Obs.bHasEnemy ? Obs.bEnemyIsHuman : Brain.bEnemyIsHuman;
+		const bool bLost = !BotRules::KeepFight(Obs.Now - Brain.StateSince, SinceSeen, Obs.Now - (std::max)(Brain.HurtAt, Brain.ShotAtAt), bFightingHuman)
 			&& (SinceSeen > 4.0f || (!Obs.bHasEnemy && SinceSeen > 1.0f));
 
-		if (bLost || (bOutsideStorm && (!Obs.bHasEnemy || Obs.EnemyDist > 800.0f)))
+		// Deep in the storm a bot used to drop any fight past 800u and run, even with the enemy still shooting at it (the user missed several shots at a bot
+		// out of the circle and was ignored). Somebody trading shots with it right now keeps it in the fight while the storm can be afforded: health and
+		// shield for 15 more seconds of storm on top of 30 to spare.
+		const float StormTick = !Obs.bZoneKnown ? 1.0f : (Obs.ZoneRadius > 50000.0f ? 1.0f : (Obs.ZoneRadius > 25000.0f ? 2.0f : (Obs.ZoneRadius > 12000.0f ? 5.0f : 10.0f)));
+		const bool bTrading = Obs.bHasEnemy && Obs.bEnemyVisible && Obs.bHasGun && (Obs.Now - Brain.HurtAt < 4.0f || Obs.Now - Brain.ShotAtAt < 4.0f)
+			&& Obs.EnemyDist < 4500.0f && Obs.Health + Obs.Shield > StormTick * 15.0f + 30.0f;
+
+		if (bLost || (bOutsideStorm && !bTrading && (!Obs.bHasEnemy || Obs.EnemyDist > 800.0f)))
 		{
 			SetState(Brain, EBotBrainState::Ground, Obs.Now, Id);
 			Action.bStop = true;
@@ -10177,9 +11815,10 @@ namespace BotBrain
 			// gun: get to a sensible range, strafe, keep facing them and shoot
 			// Real fights end ~2 m apart (the replays) and these bots hung at 15 m (a median closest approach of 568u with a gun), plinking away. With wood in the bag the
 			// fight is a build fight, and those are fought close; only a sniper keeps its distance.
-			float Preferred = Obs.bHeldShotgun ? 500.0f : (Obs.bHeldSniper ? 1500.0f : (std::min)(1000.0f, Obs.HeldRange * 0.4f));
+			float Preferred = !BotOff(2048) ? (float)BotRules::PreferredRange(Obs.Guns, Obs.bHeldShotgun, Obs.bHeldSniper, Obs.HeldRange, Obs.Now < Brain.PushUntil, Obs.Health + Obs.Shield)
+				: Obs.bHeldShotgun ? (Obs.Now < Brain.PushUntil ? 250.0f : 500.0f) : (Obs.bHeldSniper ? 1500.0f : (std::min)(1000.0f, Obs.HeldRange * 0.4f));
 
-			if (!Obs.bHeldShotgun && !Obs.bHeldSniper && Obs.WoodCount >= 60)
+			if (!Obs.bHeldShotgun && !Obs.bHeldSniper && Obs.BuildMats >= 60 && (BotOff(2048) || Obs.Guns.Shotgun || Obs.Guns.Spray))
 				Preferred *= 0.55f;
 
 			// Preferred range is adaptive: if closing has been working, close; if it has been getting this bot killed,
@@ -10259,7 +11898,7 @@ namespace BotBrain
 					const float GoalRange = Brain.StrafeMode == 1 ? Distance : Preferred;
 					const double GoalSide = Brain.StrafeMode == 1 ? Brain.CombatSide : 0.0;
 					double GoalX = 0.0, GoalY = 0.0;
-					BotRules::CombatGoal(Obs.Pos.X, Obs.Pos.Y, Obs.EnemyPos.X, Obs.EnemyPos.Y, GoalRange, GoalSide, GoalX, GoalY);
+					BotRules::CombatGoal(Obs.Pos.X, Obs.Pos.Y, Guess.X, Guess.Y, GoalRange, GoalSide, GoalX, GoalY);
 
 					float Px = (float)(GoalX - Obs.Pos.X), Py = (float)(GoalY - Obs.Pos.Y);
 					const float GLen = std::sqrt(Px * Px + Py * Py);
@@ -10269,6 +11908,7 @@ namespace BotBrain
 						Px /= GLen;
 						Py /= GLen;
 						SteerDir(Action, Px, Py, WalkSpeed);
+						CombatObstacle(Brain, Obs, Action);
 					}
 				}
 			}
@@ -10305,6 +11945,7 @@ namespace BotBrain
 
 				Brain.AimTarget = Obs.EnemyPawn;
 				Brain.AimTargetTime = Obs.Now;
+				Brain.bEnemyIsHuman = Obs.bEnemyIsHuman;
 				Brain.FoughtPawn = Obs.EnemyPawn;
 				Brain.FoughtUntil = Obs.Now + 90.0f;
 
@@ -10322,24 +11963,29 @@ namespace BotBrain
 				Brain.bSawEnemy = false;
 			}
 
-			// the trigger is pulled once it has reacted and its aim is roughly on the target (the unskilled shoot while still turning)
+			// the trigger is pulled once it has reacted and its aim is roughly on the target (the unskilled shoot while still turning).
+			// Account for deliberate AimError/Lapse offsets so high-skill bots tracking a moving target do not hold fire indefinitely.
 			const float AimOff = std::fabs(NormalizeAngle(YawToEnemy - Brain.AimYaw));
-			const float AimTolerance = 4.0f + (100.0f - (Brain.Skill < 0.0f ? 30.0f : Brain.Skill)) * 0.12f;
+			const float DeliberateOff = std::fabs((float)Brain.AimError.X) + (Obs.Now < Brain.LapseUntil ? std::fabs(Brain.LapseYaw) : 0.0f);
+			const float AimTolerance = 4.0f + (100.0f - (Brain.Skill < 0.0f ? 30.0f : Brain.Skill)) * 0.12f + DeliberateOff;
 			const bool bReacted = Brain.bSawEnemy && Obs.Now - Brain.AcquireTime >= Brain.Reaction;
 
 			// nobody hits a stranger across the map: past a certain range even the keen ones hold their fire or close in
 			const float SkillNow = Brain.Skill < 0.0f ? 30.0f : Brain.Skill;
-			const float FireRange = Obs.HeldRange > 9000.0f ? Obs.HeldRange : (std::min)(Obs.HeldRange, (Obs.bHeldShotgun ? 1100.0f : (Obs.bHeldSniper ? 5000.0f : 3000.0f * (0.6f + 0.4f * SkillNow / 100.0f))));
+			const float FireRange = (Obs.HeldRange > 9000.0f ? Obs.HeldRange : (std::min)(Obs.HeldRange, (Obs.bHeldShotgun ? 1100.0f : (Obs.bHeldSniper ? 5000.0f : 3000.0f * (0.6f + 0.4f * SkillNow / 100.0f)))))
+				* (Obs.bEnemyAirborne && !Obs.bHeldShotgun ? 1.6f : 1.0f); // somebody hanging in the sky with no cover is shot at from farther
+
+			Brain.bAimTargetAirborne = Obs.bEnemyAirborne;
 
 			// Real players fire in bursts and only while the view has settled on the target. A flat
 			// "fire at the weapon's full rate forever" reads as spray-and-pray (Syndicate PlayerBots.h:3890).
 			double BurstRoll = RandRange(0.0, 1.0);
-			const bool bBurstOn = Brain.Burst.Update(Obs.Now, Brain.Burst.BurstEnd > Obs.Now, 0.6, 0.9, 0.15, 0.3, BurstRoll);
+			const bool bBurstOn = Brain.Burst.Step(Obs.Now, 0.6, 0.9, 0.15, 0.3, BurstRoll) || Obs.bEnemyAirborne;
 			const float DesiredPitch = std::atan2((Obs.EnemyPos.Z + 10.0f) - (Obs.Pos.Z + 50.0f), (std::max)(Distance, 1.0f)) * RadToDeg;
 			// A sniper can hit from far away, so the view has to be much closer to the shot line
 			// before the trigger is pulled. The old 12 degree gate let bots fire while the pitch
 			// was still swinging up towards an airborne target.
-			const bool bPitchAligned = std::fabs(DesiredPitch - Brain.AimPitch) < (Obs.bHeldSniper ? 4.0f : 9.0f);
+			const bool bPitchAligned = std::fabs(DesiredPitch - Brain.AimPitch) < (Obs.bHeldSniper ? 4.0f : (Obs.bEnemyAirborne ? 14.0f : 9.0f));
 			const bool bOwnWall = OwnWallInFiringLine(Brain, Obs);
 
 			const bool bMuzzleBlocked = Obs.bHasEnemy && Obs.bEnemyVisible && !Obs.bEnemyShootable;
@@ -10354,13 +12000,10 @@ namespace BotBrain
 				if (Obs.Now >= Brain.SidestepUntil && Dist2D(Obs.Pos, Brain.EnemyLastPos) > 1.0f)
 				{
 					const float Len = (std::max)(1.0f, std::sqrt(Dx * Dx + Dy * Dy));
-					const float Side = Brain.CombatSide >= 0.0f ? 1.0f : -1.0f;
+					const float Side = PeekSide(Brain, Obs);
 					Brain.SidestepDir = FVector{ -Dy / Len * Side, Dx / Len * Side, 0.0f };
-					Brain.SidestepUntil = Obs.Now + 0.6f;
+					Brain.SidestepUntil = Obs.Now + (BotOff(1024) ? 0.6f : RandRange(0.35f, 0.8f));
 				}
-
-				if (Obs.Now < Brain.SidestepUntil)
-					SteerDir(Action, Brain.SidestepDir.X, Brain.SidestepDir.Y, WalkSpeed);
 
 				static int Logged = 0;
 
@@ -10378,27 +12021,93 @@ namespace BotBrain
 
 			}
 
+			// Keep sidestepping continuously across intermediate ticks until the peek window finishes.
+			if ((bOwnWall || bMuzzleBlocked) && Obs.Now < Brain.SidestepUntil)
+			{
+				SteerDir(Action, Brain.SidestepDir.X, Brain.SidestepDir.Y, WalkSpeed);
+				CombatObstacle(Brain, Obs, Action);
+			}
+
 			return;
 		}
 
-		// no gun: pickaxe
-		if (Distance < MeleeRange * 0.75f && Obs.bHasEnemy)
-			Action.bStop = true;
+		// no gun: pickaxe duel with spacing, swing-reading, baiting, circle-strafing, and recovery punishes
+		const bool bMeleeVerticalOk = !Obs.bHasEnemy || std::fabs(Obs.EnemyPos.Z - Obs.Pos.Z) < 150.0f;
+		const float MeleeSpeed = SprintSpeed * 0.96f * (Obs.Now < Brain.MeleeSlowUntil ? gMeleeSlowMult : 1.0f);
+		const float SkillNow = Brain.Skill < 0.0f ? 30.0f : Brain.Skill;
+
+		if (Obs.bHasEnemy && Obs.bEnemyVisible)
+		{
+			Brain.AimTarget = Obs.EnemyPawn;
+			Brain.AimTargetTime = Obs.Now;
+			Brain.bEnemyIsHuman = Obs.bEnemyIsHuman;
+			Brain.FoughtPawn = Obs.EnemyPawn;
+			Brain.FoughtUntil = Obs.Now + 90.0f;
+		}
+
+		// Faster strafe-side reversals in pickaxe duels so circling forces the opponent to drag their camera.
+		if (Obs.Now >= Brain.NextCombatSideAt)
+		{
+			Brain.CombatSide = -Brain.CombatSide;
+			Brain.NextCombatSideAt = Obs.Now + RandRange(1.2f, 2.6f);
+		}
+
+		// Skilled bots periodically stutter-step back at outer reach to bait a whiffed swing.
+		if (SkillNow >= 35.0f && Obs.bHasEnemy && Distance < MeleeRange + 110.0f && Obs.Now >= Brain.NextMeleeBait)
+		{
+			Brain.MeleeBaitUntil = Obs.Now + RandRange(0.28f, 0.48f);
+			Brain.NextMeleeBait = Obs.Now + RandRange(1.8f, 3.2f);
+		}
+
+		const bool bSwingReady = Obs.Now >= Brain.NextAttackTime;
+		const double SinceEnemySwing = Obs.EnemyLastFired > 0.0f ? (double)(Obs.Now - Obs.EnemyLastFired) : 99.0;
+		const auto MeleeMove = BotRules::PickaxeDuelStep(Distance, MeleeRange, SkillNow,
+			bSwingReady, SinceEnemySwing, Obs.Now < Brain.MeleeBaitUntil, Brain.CombatSide);
+
+		if (!Obs.bHasEnemy || !bMeleeVerticalOk || Distance > MeleeRange + 220.0f)
+		{
+			// Closing in or changing floors: use full navigation/pathing.
+			MoveToward(Brain, Obs, Action, Guess, MeleeSpeed, Id);
+		}
 		else
-			MoveToward(Brain, Obs, Action, Guess, SprintSpeed * 0.92f * (Obs.Now < Brain.MeleeSlowUntil ? gMeleeSlowMult : 1.0f), Id); // a swing slows the swinger, so a runner can get away
+		{
+			const float Len = (std::max)(1.0f, std::sqrt(Dx * Dx + Dy * Dy));
+			const float Ux = Dx / Len, Uy = Dy / Len;
+			float Mx = Ux * (float)MeleeMove.Forward - Uy * (float)MeleeMove.Strafe;
+			float My = Uy * (float)MeleeMove.Forward + Ux * (float)MeleeMove.Strafe;
+			const float MLen = std::sqrt(Mx * Mx + My * My);
+
+			if (MLen > 0.01f)
+			{
+				SteerDir(Action, Mx / MLen, My / MLen, MeleeSpeed);
+				CombatObstacle(Brain, Obs, Action);
+			}
+
+			// Evasive dodge hop or occasional jump-swing (sparingly, never jump-spamming).
+			const bool bJumpSwing = MeleeMove.bSwing && SkillNow >= 40.0f && RandRange(0.0f, 1.0f) < 0.28f;
+			if ((MeleeMove.bJump || bJumpSwing) && Obs.Now >= Brain.NextFightJump)
+			{
+				Action.bJump = true;
+				Brain.NextFightJump = Obs.Now + RandRange(1.6f, 3.0f);
+			}
+		}
 
 		if (Obs.bHasEnemy && Distance < 900.0f)
 		{
 			Action.bFace = true;
 			Action.Yaw = YawToEnemy;
+			Action.bSetPitch = true;
+			Action.Pitch = std::atan2((Guess.Z + 10.0f) - (Obs.Pos.Z + 50.0f), (std::max)(Distance, 1.0f)) * RadToDeg;
 		}
 
-		if (Obs.bHasEnemy && Distance < MeleeRange && Obs.Now >= Brain.NextAttackTime)
+		if (Obs.bHasEnemy && bMeleeVerticalOk && MeleeMove.bSwing && bSwingReady)
 		{
 			Action.bAttackMelee = true;
 			Brain.TargetPawn = Obs.EnemyPawn;
 			Brain.TargetDist = Distance;
-			Brain.NextAttackTime = Obs.Now + gMeleeSwingTime + RandRange(0.0f, 0.12f); // the game's own SwingTime
+			Brain.NextAttackTime = Obs.Now + gMeleeSwingTime + RandRange(0.0f, 0.10f); // the game's own SwingTime
+			if (RandRange(0.0f, 1.0f) < 0.45f)
+				Brain.CombatSide = -Brain.CombatSide; // switch circle direction right after a swing
 		}
 	}
 
@@ -10555,7 +12264,7 @@ namespace BotBrain
 		// out of sight and some way off: patch up, or just carry on
 		if (SinceSeen > 1.5f && (Distance > 1400.0f || (Distance > 700.0f && Obs.bNeedsHeal)))
 		{
-			if (Obs.bNeedsHeal)
+			if (Obs.bNeedsHeal && CanStartHeal(Brain, Obs, false))
 			{
 				SetState(Brain, EBotBrainState::Heal, Obs.Now, Id);
 				DecideHeal(Brain, Obs, Action, Id);
@@ -10661,7 +12370,7 @@ namespace BotBrain
 
 			// Shot from somewhere it cannot see: the wall MaybeBuild queues for it goes up first, and only then does the heal start.
 			// Bounded: the wait ends 4 s after the hit, and a queued piece is dropped after 3.5 s anyway.
-			if (!Brain.BuildQueue.empty() && Obs.Now - Brain.HurtAt < 4.0f && !(Obs.bHasEnemy && Obs.bEnemyVisible))
+			if (!Brain.BuildQueue.empty() && (Obs.Now - Brain.HurtAt < 4.0f || Obs.Now - Brain.CoverBuildAt < 2.0f) && !(Obs.bHasEnemy && Obs.bEnemyVisible))
 			{
 				Action.bStop = true;
 				return;
@@ -10681,9 +12390,12 @@ namespace BotBrain
 					Closing = (std::max)(0.0f, Brain.EnemyVel.X * Tx + Brain.EnemyVel.Y * Ty);
 				}
 
-				if (Obs.EnemyDist / (std::max)(550.0f, Closing) < Obs.HealUseTime + 1.0f)
+				const float CoverSlack = BoxSidesClosed(Brain, Obs) >= 2 ? 2.5f : 0.0f;
+
+				if (Obs.EnemyDist / (std::max)(550.0f, Closing) + CoverSlack < Obs.HealUseTime + 1.0f)
 				{
-					SetState(Brain, EBotBrainState::Ground, Obs.Now, Id);
+					Brain.NoHealUntil = Obs.Now + 3.0f;
+					SetState(Brain, ShouldFlee(Brain, Obs) ? EBotBrainState::Retreat : EBotBrainState::Ground, Obs.Now, Id);
 					return;
 				}
 			}
@@ -10722,7 +12434,7 @@ namespace BotBrain
 		// A sound from across the POI should not abort a heal on the same tick it started
 		// (the log showed start -> stop with heard=true). Only a genuinely nearby noise matters.
 		const bool bHeard = Obs.bHeardSound && Obs.SoundTime > Brain.HealStart && Dist2D(Obs.Pos, Obs.SoundPos) < 1800.0f;
-		const bool bClose = Obs.bHasEnemy && Obs.EnemyDist < 1200.0f;
+		const bool bClose = Obs.bHasEnemy && Obs.EnemyDist < (BoxSidesClosed(Brain, Obs) >= 2 ? 450.0f : 1200.0f);
 
 		if (bThreat || bHurt || bStorm || bHeard || bClose)
 		{
@@ -10924,6 +12636,7 @@ namespace BotBrain
 			if (Dist2D(Obs.Pos, Obs.PickupPos) < 130.0f)
 			{
 				Brain.TargetPickup = (AFortPickup*)Obs.PickupPtr;
+				Brain.TargetPickupKind = Obs.PickupKind;
 				Action.bPickup = true;
 				Action.bStop = true;
 				Brain.IslandUntil = Obs.Now + 0.6f;
@@ -10987,8 +12700,9 @@ namespace BotBrain
 		// 16 wood (Syndicate's UpdatePanicBox requires a real incoming shot, not a bad landing).
 		auto Fell = gFallTime.find(Obs.SelfPawn);
 		const bool bOwnFall = Fell != gFallTime.end() && Obs.Now - Fell->second < 1.5f;
-		const bool bHurt = Brain.PrevTotal > 0.0f && Total < Brain.PrevTotal - 4.0f && !bOwnFall
-			&& !(bInStorm && !(Obs.bHasEnemy && Obs.EnemyDist < 4500.0f));
+		const float StormTick = !Obs.bZoneKnown ? 1.0f : (Obs.ZoneRadius > 50000.0f ? 1.0f : (Obs.ZoneRadius > 25000.0f ? 2.0f : (Obs.ZoneRadius > 12000.0f ? 5.0f : 10.0f)));
+		const float MinHurtDrop = bInStorm ? (StormTick + 3.0f) : 4.0f;
+		const bool bHurt = Brain.PrevTotal > 0.0f && Total < Brain.PrevTotal - MinHurtDrop && !bOwnFall;
 		Brain.HurtFrom = Brain.PrevTotal;
 		Brain.PrevTotal = Total;
 
@@ -11013,7 +12727,26 @@ namespace BotBrain
 				// A human who shoots back gets a fight, not a bot that instantly turns tail. Hold the flee/cover decisions
 				// briefly so the bot answers the shot first; it can still break off after that if it is really losing.
 				if (Obs.bEnemyIsHuman && Obs.bEnemyVisible)
-					Brain.NoFleeUntil = Obs.Now + 2.5f;
+					Brain.NoFleeUntil = (std::max)(Brain.NoFleeUntil, Obs.Now + 2.5f);
+			}
+		}
+
+		// A real player's shot passed close by (NoteHumanShot): a miss is still somebody shooting at it. It provokes the bot like a hit (who it is fighting,
+		// no instant flight from a human), and with nobody in view it turns to where the shot came from, wherever it was going (the storm included).
+		const bool bShotNear = Brain.ShotAtAt > Brain.ShotAtHandled && Obs.Now - Brain.ShotAtAt < 1.0f;
+
+		if (bShotNear)
+		{
+			Brain.ShotAtHandled = Brain.ShotAtAt;
+
+			if (Obs.bHasEnemy && Obs.bEnemyIsHuman && Dist2D(Obs.EnemyPos, Brain.ShotAtFrom) < 600.0f)
+			{
+				Brain.FoughtPawn = Obs.EnemyPawn;
+				Brain.FoughtUntil = Obs.Now + 90.0f;
+				Brain.IgnoreUntil = 0.0f;
+
+				if (Obs.bEnemyVisible)
+					Brain.NoFleeUntil = (std::max)(Brain.NoFleeUntil, Obs.Now + 2.0f);
 			}
 		}
 
@@ -11036,7 +12769,7 @@ namespace BotBrain
 			return false;
 		}
 
-		if ((bHurt || bStaredDown) && Obs.Now > Brain.ConfusedUntil + 4.0f && !Brain.bBoxPending)
+		if ((bHurt || bStaredDown || bShotNear) && Obs.Now > Brain.ConfusedUntil + 4.0f && !Brain.bBoxPending)
 		{
 			Brain.ConfusedUntil = Obs.Now + 1.5f;
 			Brain.bBoxPending = true;
@@ -11062,6 +12795,15 @@ namespace BotBrain
 				Brain.bLookAtAttacker = true;
 				Brain.EnemyLastPos = Obs.EnemyPos;
 				Brain.EnemyLastSeen = Obs.Now; // no longer a stranger behind its back: the field of view no longer hides them
+				Brain.IgnoreUntil = 0.0f;
+			}
+			else if (bShotNear)
+			{
+				// the crack of the shot says where from, roughly
+				Brain.LookTarget = std::atan2(Brain.ShotAtFrom.Y - Obs.Pos.Y, Brain.ShotAtFrom.X - Obs.Pos.X) * RadToDeg + RandRange(-20.0f, 20.0f);
+				Brain.bLookAtAttacker = true;
+				Brain.EnemyLastPos = Brain.ShotAtFrom;
+				Brain.EnemyLastSeen = Obs.Now;
 				Brain.IgnoreUntil = 0.0f;
 			}
 			else if (Obs.Now - Brain.EnemyLastSeen < 12.0f && Brain.EnemyLastPos.X != 0.0f)
@@ -11113,12 +12855,12 @@ namespace BotBrain
 
 			// A player only boxes up when there is a real threat and enough material for a proper
 			// shelter; 16 wood used to produce a four-wall "panic box" that did nothing.
-			if (Obs.WoodCount >= 60 && Obs.Now >= Brain.NextPanicBoxAt
+			if (Obs.BuildMats >= 60 && Obs.Now >= Brain.NextPanicBoxAt && !MustMove(Brain, Obs)
 				&& !(Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius)
 				&& !Brain.bBreaking && BoxSidesClosed(Brain, Obs) < 2)
 			{
 				Action.bBoxUp = true;
-				Action.bBoxRoof = Obs.bHasEnemy && Obs.EnemyDist < 3000.0f && Obs.WoodCount >= 90;
+				Action.bBoxRoof = WantsBoxRoof(Obs);
 				Action.bStop = true;
 				Brain.NextPanicBoxAt = Obs.Now + 14.0f;
 				Brain.PauseUntil = Obs.Now + 3.0f;
@@ -11198,6 +12940,8 @@ namespace BotBrain
 		Brain.RampPlaced = 0;
 		Brain.RampWanted = Count;
 		Brain.RampFails = 0;
+		Brain.bRampRealigned = false;
+		Brain.RampRefusal = "";
 		Brain.bRampWalls = bWalls;
 		Brain.RampUntil = Obs.Now + 6.0f + Count * 2.5f;
 		Brain.RampNextPiece = 0.0f;
@@ -11208,7 +12952,7 @@ namespace BotBrain
 
 		// already past the stand point (the first ramp is ahead of it): straight to building
 		const float Along = (Obs.Pos.X - Brain.RampStand.X) * Dx + (Obs.Pos.Y - Brain.RampStand.Y) * Dy;
-		Brain.RampPhase = (Along >= -60.0f && std::fabs((Obs.Pos.X - Brain.RampStand.X) * Dy - (Obs.Pos.Y - Brain.RampStand.Y) * Dx) < 200.0f) ? 1 : 0;
+		Brain.RampPhase = (Along >= -60.0f && Along <= 130.0f && std::fabs((Obs.Pos.X - Brain.RampStand.X) * Dy - (Obs.Pos.Y - Brain.RampStand.Y) * Dx) < 140.0f) ? 1 : 0;
 
 		Brain.NavPath.clear();
 		Brain.bNavWanted = false;
@@ -11227,8 +12971,9 @@ namespace BotBrain
 	{
 		static int Logged = 0;
 
-		if (++Logged <= 60)
-			LOG_INFO(LogBots, "BotRamp #{} ({}) ends: {} after {} of {} ramp(s), {:+.0f} high from the foot", Id, Brain.RampWhy, How, Brain.RampPlaced, Brain.RampWanted, Obs.Pos.Z - 88.0f - Brain.RampTile0.Z);
+		if (++Logged <= (gBotDiag ? 4000 : 60))
+			LOG_INFO(LogBots, "BotRamp #{} ({}) ends: {} after {} of {} ramp(s), {:+.0f} high from the foot{}{}", Id, Brain.RampWhy, How, Brain.RampPlaced, Brain.RampWanted, Obs.Pos.Z - 88.0f - Brain.RampTile0.Z,
+				Brain.RampRefusal[0] ? ", last refusal: " : "", Brain.RampRefusal);
 
 		Brain.bRampPlan = false;
 		Brain.NextRampPlan = Obs.Now + RandRange(4.0f, 8.0f);
@@ -11241,7 +12986,7 @@ namespace BotBrain
 		const bool bFightNow = Brain.State == EBotBrainState::Engage || Brain.State == EBotBrainState::Retreat;
 
 		if (Brain.bRampCranking && bFightNow && std::string(How) == "walked off the top"
-			&& Brain.CrankStories < 8 && Obs.Now < Brain.CrankUntil && Obs.WoodCount >= 20
+			&& Brain.CrankStories < 8 && Obs.Now < Brain.CrankUntil && Obs.BuildMats >= 20
 			&& Obs.bHasEnemy && (Obs.bEnemyVisible || Obs.Now - Brain.EnemyLastSeen < 4.0f)
 			&& !BotRules::HeightCapped(Obs.Pos.Z - 88.0f, Obs.EnemyPos.Z, Brain.CrankBaseZ))
 		{
@@ -11281,7 +13026,7 @@ namespace BotBrain
 	// it goes, and backs off enough tiles that a straight run of ramps arrives at the top (each rises 384).
 	inline bool TryClimbPlan(BotBrainState& Brain, const BotObservation& Obs, const FVector& Goal, const char* Why, int Id)
 	{
-		if (Obs.WoodCount < 20 || Obs.Now < Brain.NextRampPlan || Brain.bRampPlan || !gTraceBudget || gTracesFrame > gTraceBudget)
+		if (Obs.BuildMats < 20 || Obs.Now < Brain.NextRampPlan || Brain.bRampPlan || !gTraceBudget || gTracesFrame > gTraceBudget)
 			return false;
 
 		Brain.NextRampPlan = Obs.Now + 8.0f;
@@ -11326,7 +13071,7 @@ namespace BotBrain
 
 		const int Count = (std::max)(1, (std::min)(4, (int)std::ceil((Height + 30.0f) / TileRise)));
 
-		if (Obs.WoodCount < Count * 10)
+		if (Obs.BuildMats < Count * 10)
 			return false;
 
 		// the first ramp starts Count tiles before the high tile; if that is behind the bot it backs off first, along open ground
@@ -11359,7 +13104,7 @@ namespace BotBrain
 		if (!Brain.bRampPlan)
 			return;
 
-		const bool bFight = Brain.State == EBotBrainState::Engage || Brain.State == EBotBrainState::Retreat;
+		const bool bFight = Brain.State == EBotBrainState::Engage;
 
 		if (Obs.Now > Brain.RampUntil)
 			return EndRampPlan(Brain, Obs, "ran out of time", Id);
@@ -11367,7 +13112,8 @@ namespace BotBrain
 		if (Brain.RampFails >= 2)
 			return EndRampPlan(Brain, Obs, "the game refused the pieces", Id);
 
-		if (Brain.State == EBotBrainState::Skydive || Brain.State == EBotBrainState::Glide || Brain.State == EBotBrainState::Heal)
+		if (Brain.State == EBotBrainState::Skydive || Brain.State == EBotBrainState::Glide
+			|| Brain.State == EBotBrainState::Heal || Brain.State == EBotBrainState::Retreat)
 			return EndRampPlan(Brain, Obs, "something else came first", Id);
 
 		// A player cranks precisely when the enemy is close, so only give up if they are almost on top
@@ -11382,6 +13128,11 @@ namespace BotBrain
 		{
 			const float Gx = Brain.RampStand.X - Obs.Pos.X, Gy = Brain.RampStand.Y - Obs.Pos.Y;
 			const float Dist = std::sqrt(Gx * Gx + Gy * Gy);
+
+			const float OffLine = std::fabs(Gx * Dy - Gy * Dx);
+
+			if (Obs.Now - Brain.RampProgressAt > 5.0f && OffLine >= 140.0f)
+				return EndRampPlan(Brain, Obs, "could not line up with it", Id);
 
 			if (Dist < 90.0f || Obs.Now - Brain.RampProgressAt > 5.0f)
 			{
@@ -11407,7 +13158,29 @@ namespace BotBrain
 			Brain.RampProgressAt = Obs.Now;
 		}
 
-		if (Along > TileSize * Brain.RampWanted + 150.0f)
+		// How far off the middle of the ramp it is (positive towards (-Dy, Dx)), and whether it is where the ramps built so far would have carried it.
+		// A bot that walked past beside its ramp (or under it) used to carry on to "walked off the top" at ground level.
+		const float Lateral = (Obs.Pos.Y - Brain.RampTile0.Y) * Dx - (Obs.Pos.X - Brain.RampTile0.X) * Dy;
+		const float Height = Obs.Pos.Z - 88.0f - Brain.RampTile0.Z;
+		const float Expected = (std::max)(0.0f, (std::min)(Along, TileSize * Brain.RampPlaced)) * (TileRise / TileSize);
+
+		if (Brain.RampPlaced > 0 && Obs.MovementMode == 1 && Along > 200.0f && Height < Expected - 170.0f)
+		{
+			if (Brain.bRampRealigned || Brain.RampPlaced > 1)
+				return EndRampPlan(Brain, Obs, "missed the ramp", Id);
+
+			Brain.bRampRealigned = true; // back to the foot, once
+			Brain.RampPhase = 0;
+			Brain.RampProgressAt = Obs.Now;
+			Brain.RampBest = -1e9f;
+			Brain.RampUntil = (std::max)(Brain.RampUntil, Obs.Now + 5.0f);
+			return;
+		}
+
+		// With protective front walls (bRampWalls), the wall sits at Along == TileSize * RampWanted;
+		// finish the story just before hitting that wall so 90s/cranks chain cleanly instead of stalling 3s into it.
+		const float FinishAlong = Brain.bRampWalls ? (TileSize * Brain.RampWanted - 60.0f) : (TileSize * Brain.RampWanted + 150.0f);
+		if (Along > FinishAlong)
 			return EndRampPlan(Brain, Obs, "walked off the top", Id);
 
 		if (Obs.Now - Brain.RampProgressAt > 3.0f)
@@ -11419,7 +13192,7 @@ namespace BotBrain
 
 		if (!bRampPending && Brain.RampPlaced < Brain.RampWanted && Along >= TileSize * Brain.RampPlaced - 420.0f && Obs.Now >= Brain.RampNextPiece)
 		{
-			if (Obs.WoodCount < 10)
+			if (Obs.BuildMats < 10)
 				return EndRampPlan(Brain, Obs, "out of wood", Id);
 
 			const int i = Brain.RampPlaced;
@@ -11427,7 +13200,7 @@ namespace BotBrain
 			Action.Pieces.push_back({ PieceStair, At, Yaw, true });
 
 			// a wall at the top of the ramp, between the bot and whoever is shooting from up ahead
-			if (Brain.bRampWalls && Obs.WoodCount >= 20)
+			if (Brain.bRampWalls && Obs.BuildMats >= 20)
 				Action.Pieces.push_back({ PieceWall, FVector{ At.X + Dx * TileSize * 0.5f, At.Y + Dy * TileSize * 0.5f, At.Z }, Yaw, false }); // standing on the ramp's own level, the whole tile high
 
 			Brain.RampNextPiece = Obs.Now + 0.3f;
@@ -11444,7 +13217,11 @@ namespace BotBrain
 		}
 		else
 		{
-			SteerDir(Action, Dx, Dy, RunSpeed);
+			// up the middle: steer back towards the ramp's centre line, harder the further off it is
+			const float Pull = (std::max)(-1.0f, (std::min)(1.0f, Lateral / 180.0f));
+			const float Sx = Dx + Dy * Pull, Sy = Dy - Dx * Pull;
+			const float Len = std::sqrt(Sx * Sx + Sy * Sy);
+			SteerDir(Action, Sx / Len, Sy / Len, RunSpeed);
 			Action.bStop = false;
 
 			// the ramp's foot can stand a little proud of uneven ground: hop onto it when it stops making headway there
@@ -11476,6 +13253,16 @@ namespace BotBrain
 			&& !TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, FVector{ Obs.Pos.X, Obs.Pos.Y, FeetZ + 420.0f }, FVector{ End.X, End.Y, FeetZ + 420.0f });
 	}
 
+	// A push on an enemy: for a few seconds the close-range gun comes out early and the bot closes right in.
+	inline void StartPush(BotBrainState& Brain, const BotObservation& Obs)
+	{
+		if (BotOff(64) || !Obs.BestCloseGunDef)
+			return;
+
+		Brain.PushUntil = Obs.Now + 8.0f;
+		Brain.NextEquipTime = 0.0f;
+	}
+
 	// Start a retained crank sequence: the height where the fight began, a 20 s ceiling, at most 8 stories.
 	inline void BeginCrankSequence(BotBrainState& Brain, const BotObservation& Obs, float Dx, float Dy, int Id)
 	{
@@ -11496,7 +13283,7 @@ namespace BotBrain
 	{
 		if (Brain.bRampPlan || Brain.CrankNextAt > 0.0f || Obs.Now < Brain.NextCrankAttempt) return;
 		if (Brain.State != EBotBrainState::Engage || !Obs.bHasEnemy || !Obs.bEnemyVisible || !Obs.bHasGun) return;
-		if ((Obs.MovementMode != 1 && Obs.MovementMode != 3) || Obs.WoodCount < 40) return;
+		if ((Obs.MovementMode != 1 && Obs.MovementMode != 3) || Obs.BuildMats < (BotOff(8) ? 40 : 30)) return;
 		if (Obs.EnemyDist < 400.0f || Obs.EnemyDist > 2500.0f) return;
 
 		// Do not start a visible construction project when a third party is nearby: Syndicate's
@@ -11515,13 +13302,14 @@ namespace BotBrain
 
 		Brain.NextCrankAttempt = Obs.Now + 6.0f;
 
-		if (!BotRules::StableGate((uint64_t)Id, (uint64_t)(Obs.Now / 2.0f), 9, 0.7)) return;
+		if (!BotRules::StableGate((uint64_t)Id, (uint64_t)(Obs.Now / 2.0f), 9, 0.7 * (BotOff(2048) ? 1.0 : (std::min)(1.0, BotRules::PushFactor(Obs.Guns, Obs.Health + Obs.Shield, Obs.BuildMats))))) return;
 
 		const float Dx = Obs.EnemyPos.X - Obs.Pos.X, Dy = Obs.EnemyPos.Y - Obs.Pos.Y;
 
 		if (!RampLaneClear(Obs, Dx, Dy)) return;
 
 		BeginCrankSequence(Brain, Obs, Dx, Dy, Id);
+		StartPush(Brain, Obs);
 		StartRampPlan(Brain, Obs, Dx, Dy, 1, 1, Obs.Pos.Z - 88.0f, true, "cranks a 90 in a fight", Id);
 	}
 
@@ -11531,6 +13319,314 @@ namespace BotBrain
 	//  - being shot: a wall in the line of fire, or (the better ones) a ramp with a wall on it, which is cover and height at once
 	//  - hiding or healing with the enemy about: a wall towards where they were
 	// A wall between the bot and its enemy when it is hurt in a fight or hiding to heal.
+	// A roof over a new box. Players in the Season 7 videos (autoimprove/video/REFERENCE.md) usually closed the top; bots only did with an enemy
+	// within 30 m and 90 materials. Now always with an enemy that close, and most of the time otherwise.
+	inline bool WantsBoxRoof(const BotObservation& Obs)
+	{
+		if (BotOff(32))
+			return Obs.bHasEnemy && Obs.EnemyDist < 3000.0f && Obs.BuildMats >= 90;
+
+		return Obs.BuildMats >= 60 && ((Obs.bHasEnemy && Obs.EnemyDist < 3000.0f) || RandRange(0.0f, 1.0f) < 0.7f);
+	}
+
+	// After a kill some players put cover up before they heal or loot, more often the better ones (same reference). Only when there is something to
+	// heal: a full-health player mostly just takes the loot.
+	inline bool MaybeCoverAfterKill(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action, int Id)
+	{
+		const bool bStorm = Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius;
+
+		if (Brain.Kills > Brain.KillsCovered)
+		{
+			Brain.KillsCovered = Brain.Kills;
+			const float Skill = Brain.Skill < 0.0f ? 30.0f : Brain.Skill;
+
+			if (Obs.bCanHeal && Obs.Health + Obs.Shield < 150.0f && Obs.BuildMats >= 60 && RandRange(0.0f, 1.0f) < 0.15f + Skill / 200.0f)
+			{
+				Brain.KillCoverAt = Obs.Now + RandRange(0.3f, 1.0f);
+				Brain.KillsSeen = Brain.Kills; // no dancing while doing that
+			}
+		}
+
+		if (Brain.KillCoverAt <= 0.0f || Obs.Now < Brain.KillCoverAt)
+			return false;
+
+		Brain.KillCoverAt = 0.0f;
+
+		// somebody else in its face, the storm, or a box round it already: nothing to add
+		if (bStorm || MustMove(Brain, Obs) || Obs.MovementMode != 1 || Brain.bRampPlan || Brain.bBreaking || !Brain.BuildQueue.empty()
+			|| (Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist < 1500.0f) || BoxSidesClosed(Brain, Obs) >= 2)
+			return false;
+
+		Action.bBoxUp = true;
+		Action.bBoxRoof = WantsBoxRoof(Obs);
+		Action.bStop = true;
+		Brain.NextBoxUp = Obs.Now + 25.0f;
+		Brain.PauseUntil = Obs.Now + 3.0f;
+		Brain.CoverBuildAt = Obs.Now;
+
+		if (CanStartHeal(Brain, Obs, true))
+			SetState(Brain, EBotBrainState::Heal, Obs.Now, Id);
+
+		static int Covered = 0;
+
+		if (++Covered <= 25)
+			LOG_INFO(LogBots, "BotDefend #{} takes cover after a kill ({:.0f} health, {:.0f} shield, {} wood)", Id, Obs.Health, Obs.Shield, Obs.WoodCount);
+
+		return true;
+	}
+
+	// A box is kept closed while the bot is in it and somebody is still at it: a wall (or the roof) that has been shot away is put back after a
+	// moment, one piece at a time. Stops once the bot has made itself a way out (TryExitDoor), left the tile, or nothing has happened for a while.
+	inline bool MaybeKeepBox(BotBrainState& Brain, const BotObservation& Obs, int Id)
+	{
+		if (Brain.BoxedAt <= 0.0f || Obs.Now - Brain.BoxedAt > 30.0f || Obs.Now < Brain.NextBoxRepair || Brain.BoxRepairs >= 8)
+			return false;
+
+		if (MustMove(Brain, Obs) || Brain.ExitDoor || Brain.bBreaking || Brain.bRampPlan || !Brain.BuildQueue.empty() || Obs.MovementMode != 1 || Obs.BuildMats < 10)
+			return false;
+
+		const FVector Centre = Brain.BoxCentre;
+		const float Feet = Obs.Pos.Z - 88.0f;
+
+		if (Dist2D(Obs.Pos, Centre) > 250.0f || std::fabs(Feet - Centre.Z) > 250.0f || (Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius))
+			return false;
+
+		if (!(Obs.Now - Brain.HurtAt < 6.0f || Obs.Now - Brain.ShotAtAt < 6.0f || (Obs.bHasEnemy && Obs.bEnemyVisible)))
+			return false;
+
+		bool Sides[4] = {}, bRoof = false;
+
+		for (auto Piece : Brain.BuiltPieces)
+		{
+			if (!PieceAlive(Piece) || IsPieceKind(Piece->ClassPrivate, 4))
+				continue;
+
+			const FVector At = Piece->GetActorLocation();
+			const float Dx = At.X - Centre.X, Dy = At.Y - Centre.Y;
+			const float D = std::sqrt(Dx * Dx + Dy * Dy);
+
+			if (D < 90.0f)
+				bRoof = bRoof || (At.Z > Centre.Z + 200.0f && At.Z < Centre.Z + TileRise * 3.0f);
+			else if (D <= 460.0f && std::fabs(At.Z - Centre.Z) < 300.0f)
+				Sides[(((int)std::lround(std::atan2(Dy, Dx) / (3.14159265358979323846f / 2.0f)) % 4) + 4) % 4] = true;
+		}
+
+		// the side towards whoever is shooting first
+		const FVector Threat = Obs.bHasEnemy ? Obs.EnemyPos : Brain.EnemyLastPos;
+		int Side = -1;
+		float Best = -1e18f;
+
+		for (int i = 0; i < 4; ++i)
+		{
+			const float Sx = i == 0 ? 1.0f : (i == 2 ? -1.0f : 0.0f), Sy = i == 1 ? 1.0f : (i == 3 ? -1.0f : 0.0f);
+			const float Facing = Sx * (Threat.X - Centre.X) + Sy * (Threat.Y - Centre.Y);
+
+			if (!Sides[i] && Facing > Best)
+			{
+				Side = i;
+				Best = Facing;
+			}
+		}
+
+		if (Side < 0 && (bRoof || !Brain.bBoxHasRoof))
+			return false;
+
+		const FVector Pos = Obs.Pos;
+		const bool bTwoHigh = Centre.Z + TileRise - Feet < 230.0f;
+		BotBrainState::BuildOrder Order;
+		Order.QueuedAt = Obs.Now;
+
+		if (Side >= 0)
+		{
+			const float Sx = Side == 0 ? 1.0f : (Side == 2 ? -1.0f : 0.0f), Sy = Side == 1 ? 1.0f : (Side == 3 ? -1.0f : 0.0f);
+			Order.Kind = PieceWall;
+			Order.Location = FVector{ Centre.X + Sx * 256.0f, Centre.Y + Sy * 256.0f, Centre.Z };
+			Order.Yaw = Sx != 0.0f ? 0.0f : 90.0f;
+			Order.FaceYaw = Side * 90.0f;
+			Order.FacePitch = PitchToBuild(FVector{ Pos.X, Pos.Y, Pos.Z + 40.0f }, FVector{ Order.Location.X, Order.Location.Y, Order.Location.Z + 80.0f });
+			Brain.BuildQueue.push_back(Order);
+
+			if (bTwoHigh)
+			{
+				Order.Location.Z += TileRise;
+				Brain.BuildQueue.push_back(Order);
+			}
+		}
+		else
+		{
+			Order.Kind = PieceRoof;
+			Order.Location = FVector{ Centre.X, Centre.Y, Centre.Z + TileRise * (bTwoHigh ? 2 : 1) };
+			Order.FaceYaw = Brain.bHaveAim ? Brain.AimYaw : 0.0f;
+			Order.FacePitch = 70.0f;
+			Brain.BuildQueue.push_back(Order);
+		}
+
+		++Brain.BoxRepairs;
+		const float Skill = Brain.Skill < 0.0f ? 30.0f : Brain.Skill;
+		Brain.NextBoxRepair = Obs.Now + RandRange(0.5f, 1.0f) + (100.0f - Skill) * 0.006f;
+		Brain.CoverBuildAt = Obs.Now;
+
+		// building takes the hands: a heal under way starts over once the piece is up
+		if (Brain.State == EBotBrainState::Heal)
+			Brain.HealStart = 0.0f;
+
+		static int Repaired = 0;
+
+		if (++Repaired <= 40)
+			LOG_INFO(LogBots, "BotBuild #{} puts the {} of its box back", Id, Side >= 0 ? "wall" : "roof");
+
+		return true;
+	}
+
+	// ---- stepping out from cover ----
+	// The camera sits over the right shoulder, so stepping out to the right shows the least of the body for the most view; and the same angle
+	// twice is what gets a peeker shot. Better bots go right first and switch now and then. +1 = right, -1 = left.
+	inline float PeekSide(BotBrainState& Brain, const BotObservation& Obs)
+	{
+		if (BotOff(1024))
+			return Brain.CombatSide >= 0.0f ? 1.0f : -1.0f;
+
+		const float Skill = Brain.Skill < 0.0f ? 30.0f : Brain.Skill;
+		float Side = RandRange(0.0f, 1.0f) < 0.5f + Skill / 250.0f ? 1.0f : -1.0f;
+
+		if (Obs.Now - Brain.LastPeekAt < 4.0f && Brain.LastPeekSide != 0.0f && RandRange(0.0f, 1.0f) < 0.15f + Skill / 250.0f)
+			Side = -Brain.LastPeekSide;
+
+		Brain.LastPeekSide = Side;
+		Brain.LastPeekAt = Obs.Now;
+		return Side;
+	}
+
+	// ---- rockets ----
+	// Tournament players put rockets into an enemy's build, and into the bottom of a tower to drop it (autoimprove/video/RESEARCH.md). A bot with a
+	// launcher does the same when a player-built piece is between it and its enemy, or holds the enemy up.
+	inline bool PlayerBuilt(UObject* Actor)
+	{
+		return Actor && ((AActor*)Actor)->GetName().rfind("PBWA_", 0) == 0 && IsLiveBuilding((AActor*)Actor);
+	}
+
+	inline bool FindRocketMark(const BotBrainState& Brain, const BotObservation& Obs, FVector& Out, const char*& Why)
+	{
+		const FVector Muzzle{ Obs.Pos.X, Obs.Pos.Y, Obs.Pos.Z + 50.0f };
+
+		auto Mine = [&](UObject* Piece) { return std::find(Brain.BuiltPieces.begin(), Brain.BuiltPieces.end(), (AActor*)Piece) != Brain.BuiltPieces.end(); };
+
+		// a tower: the lowest built piece under the enemy
+		if (Obs.EnemyPos.Z - Obs.Pos.Z > 600.0f)
+		{
+			float From = Obs.EnemyPos.Z - 100.0f;
+			bool bFound = false;
+
+			for (int Try = 0; Try < 6; ++Try)
+			{
+				UObject* Hit = nullptr;
+				FVector Point{};
+
+				if (!TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, FVector{ Obs.EnemyPos.X, Obs.EnemyPos.Y, From }, FVector{ Obs.EnemyPos.X, Obs.EnemyPos.Y, Obs.Pos.Z - 400.0f }, nullptr, nullptr, &Hit, &Point))
+					break;
+
+				if (PlayerBuilt(Hit) && !Mine(Hit))
+				{
+					Out = ((AActor*)Hit)->GetActorLocation();
+					Out.Z += 100.0f;
+					bFound = true;
+				}
+
+				From = (std::min)(Point.Z, From) - 60.0f;
+			}
+
+			if (bFound)
+			{
+				Why = "at the bottom of its enemy's tower";
+				return true;
+			}
+		}
+
+		// cover: a built piece in the way, close to the enemy
+		UObject* Hit = nullptr;
+		FVector Point{};
+
+		if (TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, Muzzle, Obs.EnemyPos, nullptr, nullptr, &Hit, &Point) && PlayerBuilt(Hit) && !Mine(Hit) && Dist2D(Point, Obs.EnemyPos) < 700.0f)
+		{
+			Out = Point;
+			Why = "into its enemy's cover";
+			return true;
+		}
+
+		return false;
+	}
+
+	// True while a rocket shot is being lined up: nothing else (building, swapping guns) then.
+	inline bool MaybeRocket(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action, int Id)
+	{
+		if (BotOff(512) || !Obs.LauncherDef || Obs.Rockets <= 0)
+		{
+			Brain.RocketFireAt = 0.0f;
+			return false;
+		}
+
+		if (Brain.RocketFireAt > 0.0f)
+		{
+			if (Obs.MovementMode != 1 || Obs.Now - Brain.RocketFireAt > 1.5f)
+			{
+				Brain.RocketFireAt = 0.0f;
+				return false;
+			}
+
+			Action.bEquip = true;
+			Action.EquipDef = Obs.LauncherDef;
+			Action.EquipGuid = Obs.LauncherGuid;
+			Action.bAttackRanged = false;
+			Action.bFace = true;
+			Action.Yaw = std::atan2(Brain.RocketAim.Y - Obs.Pos.Y, Brain.RocketAim.X - Obs.Pos.X) * RadToDeg;
+			Action.bStop = true;
+
+			if (Obs.Now >= Brain.RocketFireAt)
+			{
+				Action.bFireRocket = true;
+				Action.RocketAim = Brain.RocketAim;
+				Brain.RocketFireAt = 0.0f;
+			}
+
+			return true;
+		}
+
+		if (Obs.Now < Brain.NextRocketAt || Brain.State != EBotBrainState::Engage || !Obs.bHasEnemy || Obs.bEnemyAirborne || Obs.MovementMode != 1
+			|| Brain.bRampPlan || !Brain.BuildQueue.empty() || Obs.Health < 30.0f || Obs.EnemyDist < 1500.0f || Obs.EnemyDist > 7000.0f
+			|| Obs.Now - Brain.EnemyLastSeen > 4.0f)
+			return false;
+
+		Brain.NextRocketAt = Obs.Now + 1.0f;
+		FVector Mark{};
+		const char* Why = "";
+
+		if (!FindRocketMark(Brain, Obs, Mark, Why))
+			return false;
+
+		// something right in front of the muzzle would set it off in the bot's own face
+		if (TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, FVector{ Obs.Pos.X, Obs.Pos.Y, Obs.Pos.Z + 50.0f }, Mark) )
+		{
+			UObject* Hit = nullptr;
+			FVector Point{};
+			TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, FVector{ Obs.Pos.X, Obs.Pos.Y, Obs.Pos.Z + 50.0f }, Mark, nullptr, nullptr, &Hit, &Point);
+
+			if (Dist2D(Point, Obs.Pos) < 800.0f)
+				return false;
+		}
+
+		const float Skill = Brain.Skill < 0.0f ? 30.0f : Brain.Skill;
+		Brain.NextRocketAt = Obs.Now + RandRange(4.0f, 7.0f);
+		Brain.RocketAim = Mark;
+		Brain.RocketFireAt = Obs.Now + 0.9f - 0.004f * Skill; // time to get it out and line it up
+
+		static int Logged = 0;
+
+		if (++Logged <= 25)
+			LOG_INFO(LogBots, "BotRocket #{} takes out its launcher and fires {} ({:.0f} away, {} rockets)", Id, Why, Obs.EnemyDist, Obs.Rockets);
+
+		return true;
+	}
+
 	inline void MaybeBuild(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action, int Id)
 	{
 		// Players build while falling over small dips too (this map keeps bots in MOVE_Falling a lot),
@@ -11540,10 +13636,13 @@ namespace BotBrain
 		// away in the open, median 665u; a player throws walls behind them as they go. This runs before the 20-wood gate below so the last piece of wood still buys cover.
 		// iter28 (a wall every 1.0-1.8 s): survival at 125 / 245 s 50 / 38 -> 63 / 47.5, but struggles 335 -> 579 and move flags 492 -> 683: the bots fenced themselves (and others)
 		// in. So: one every 2.0-3.0 s and at most three per retreat.
+		if (!BotOff(32) && (MaybeCoverAfterKill(Brain, Obs, Action, Id) || MaybeKeepBox(Brain, Obs, Id)))
+			return;
+
 		if (Brain.State != EBotBrainState::Retreat)
 			Brain.RetreatWalls = 0;
 
-		if (Brain.State == EBotBrainState::Retreat && Brain.RetreatWalls < 3 && !Brain.bRampPlan && (Obs.MovementMode == 1 || Obs.MovementMode == 3) && Obs.WoodCount >= 10
+		if (Brain.State == EBotBrainState::Retreat && Brain.RetreatWalls < 3 && !Brain.bRampPlan && (Obs.MovementMode == 1 || Obs.MovementMode == 3) && Obs.BuildMats >= 10
 			&& Obs.Now - Brain.HurtAt < 2.0f && Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist > 250.0f && Obs.Now >= Brain.NextRetreatWall)
 		{
 			Brain.NextRetreatWall = Obs.Now + RandRange(2.0f, 3.0f);
@@ -11553,32 +13652,37 @@ namespace BotBrain
 			return;
 		}
 
-		if (Brain.bRampPlan || (Obs.MovementMode != 1 && Obs.MovementMode != 3) || Obs.WoodCount < 20)
+		if (Brain.bRampPlan || (Obs.MovementMode != 1 && Obs.MovementMode != 3) || Obs.BuildMats < 20)
 			return;
 
 		const float Skill = Brain.Skill < 0.0f ? 30.0f : Brain.Skill;
 		const float Aggression = Brain.Aggression < 0.0f ? 0.3f : Brain.Aggression;
 		const bool bFighting = Brain.State == EBotBrainState::Engage && Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist > 350.0f && Obs.EnemyDist < 4000.0f;
-		const bool bUnderFire = Obs.Now - Brain.HurtAt < 3.0f && Obs.bHasEnemy && Obs.EnemyDist > 250.0f && Obs.EnemyDist < 4500.0f && Obs.Now - Brain.StateSince > 0.5f
+		// shots that only just missed count too (a player walls up at the crack of a bullet, not only at the hit marker)
+		const bool bUnderFire = (Obs.Now - Brain.HurtAt < 3.0f || Obs.Now - Brain.ShotAtAt < 2.0f) && Obs.bHasEnemy && Obs.EnemyDist > 250.0f && Obs.EnemyDist < 4500.0f && Obs.Now - Brain.StateSince > 0.5f
 			&& (Brain.State == EBotBrainState::Engage || Brain.State == EBotBrainState::Retreat);
 
 		// Build-fight height budget (Syndicate CombatSkillPolicy): remember where this fight started so two
 		// duellists cannot ramp above each other forever. Reset once the encounter has been over for 5 s.
 		if (bFighting)
 		{
-			if (Brain.BuildFightBaseZ <= 0.0f)
+			if (!Brain.bHasBuildFightBaseZ)
+			{
 				Brain.BuildFightBaseZ = Obs.Pos.Z;
+				Brain.bHasBuildFightBaseZ = true;
+			}
 		}
 		else if (Obs.Now - Brain.EnemyLastSeen > 5.0f)
 		{
 			Brain.BuildFightBaseZ = 0.0f;
+			Brain.bHasBuildFightBaseZ = false;
 			Brain.bRampCranking = false;
 			Brain.CrankNextAt = 0.0f;
 			Brain.FightPieces = 0;
 			Brain.FightPieceSeq = 0;
 		}
 
-		const bool bHeightCapped = Brain.BuildFightBaseZ > 0.0f && BotRules::HeightCapped(Obs.Pos.Z, Obs.EnemyPos.Z, Brain.BuildFightBaseZ);
+		const bool bHeightCapped = Brain.bHasBuildFightBaseZ && BotRules::HeightCapped(Obs.Pos.Z, Obs.EnemyPos.Z, Brain.BuildFightBaseZ);
 		const float Above = Obs.bHasEnemy ? Obs.EnemyPos.Z - Obs.Pos.Z : 0.0f;
 		const float ToEnemyX = Obs.EnemyPos.X - Obs.Pos.X, ToEnemyY = Obs.EnemyPos.Y - Obs.Pos.Y;
 
@@ -11587,7 +13691,7 @@ namespace BotBrain
 		{
 			Brain.CrankNextAt = 0.0f;
 
-			if (Brain.bRampCranking && Brain.CrankStories < 8 && Obs.Now < Brain.CrankUntil && Obs.WoodCount >= 20
+			if (Brain.bRampCranking && Brain.CrankStories < 8 && Obs.Now < Brain.CrankUntil && Obs.BuildMats >= 20
 				&& bFighting && !bHeightCapped && RampLaneClear(Obs, Brain.CrankDx, Brain.CrankDy))
 			{
 				StartRampPlan(Brain, Obs, Brain.CrankDx, Brain.CrankDy, 1, 1, Obs.Pos.Z - 88.0f, true, "cranks a 90", Id);
@@ -11600,7 +13704,7 @@ namespace BotBrain
 		if (bFighting && Obs.bHasGun && Obs.Now >= Brain.NextRampPlan && gTracesFrame <= gTraceBudget)
 		{
 			// the enemy has the height: take it back (most players do, the better ones nearly always)
-			if (Above > 250.0f && Obs.EnemyDist < 3000.0f && Obs.WoodCount >= 20 && !bHeightCapped)
+			if (Above > 250.0f && !Obs.bEnemyAirborne && Obs.EnemyDist < 3000.0f && Obs.BuildMats >= 20 && !bHeightCapped)
 			{
 				Brain.NextRampPlan = Obs.Now + RandRange(2.0f, 4.0f);
 
@@ -11608,21 +13712,27 @@ namespace BotBrain
 				{
 					const int Count = (std::max)(2, (std::min)(4, (int)std::ceil((Above + 150.0f) / TileRise)));
 					BeginCrankSequence(Brain, Obs, ToEnemyX, ToEnemyY, Id);
-					StartRampPlan(Brain, Obs, ToEnemyX, ToEnemyY, (std::min)(Count, Obs.WoodCount / 10), 1, Obs.Pos.Z - 88.0f, bUnderFire && Obs.WoodCount >= Count * 20, "takes the height from an enemy above", Id);
+					StartPush(Brain, Obs);
+					// a protected climb (a wall in front of each ramp) against somebody shooting down: always when under fire, and by habit for the skilled and the
+					// aggressive (the sweaty build-fight reference, 2026-12-11: "sweats rarely expose an unreinforced single ramp in active combat")
+					const bool bProtect = Obs.BuildMats >= Count * 20 && (bUnderFire || Skill > 55.0f || Aggression > 0.6f);
+					StartRampPlan(Brain, Obs, ToEnemyX, ToEnemyY, (std::min)(Count, Obs.BuildMats / 10), 1, Obs.Pos.Z - 88.0f, bProtect, "takes the height from an enemy above", Id);
 					return;
 				}
 			}
 			// level ground, mid range: a ramp rush now and then, mostly from the skilled and the aggressive
-			else if (std::fabs(Above) < 250.0f && Obs.EnemyDist > 500.0f && Obs.EnemyDist < 2200.0f && Obs.WoodCount >= 40 && !bHeightCapped)
+			// (2026-12-10, the user: "they need to build more"; the 2018 reference has mid-range pushes at 15-45 m as ramp rushes: up to 3500u, every 4-8 s, from 30 materials)
+			else if (std::fabs(Above) < 250.0f && Obs.EnemyDist > 500.0f && Obs.EnemyDist < (BotOff(8) ? 2200.0f : 3500.0f) && Obs.BuildMats >= (BotOff(8) ? 40 : 30) && !bHeightCapped)
 			{
-				Brain.NextRampPlan = Obs.Now + RandRange(6.0f, 12.0f);
+				Brain.NextRampPlan = Obs.Now + (BotOff(8) ? RandRange(6.0f, 12.0f) : RandRange(4.0f, 8.0f));
 
-				const float PushOdds = (0.25f + Skill / 100.0f) * (0.4f + Aggression) * 0.8f
+				// Ramping at somebody and finishing with a shotgun is something nearly every player knew (the user, 2026-12-13); skill only shades it.
+				const float PushOdds = (BotOff(64) ? (0.25f + Skill / 100.0f) * (0.4f + Aggression) : (0.6f + Skill / 300.0f) * (0.85f + 0.4f * Aggression)) * (BotOff(8) ? 0.8f : 1.0f)
 					* (1.0f + RebootConfig::Get().Bots.PushGain * Brain.PushBias) * (1.0f - 0.3f * Brain.ModelAggression) * (1.0f + 0.3f * Brain.Tempo);
 
 				// Stable per bot and per 2 s window (Syndicate BotDifficulty::Allow): no RNG state, and the
 				// answer cannot flicker on/off several times inside one decision window.
-				if (BotRules::StableGate((uint64_t)Id, (uint64_t)(Obs.Now / 2.0f), 7, PushOdds))
+				if (BotRules::StableGate((uint64_t)Id, (uint64_t)(Obs.Now / 2.0f), 7, PushOdds * (BotOff(2048) ? 1.0 : BotRules::PushFactor(Obs.Guns, Obs.Health + Obs.Shield, Obs.BuildMats))))
 				{
 					// Try the direct lane, then a quarter turn either side (Syndicate's orientation
 					// search). We used to give up as soon as the one chosen axis was obstructed.
@@ -11639,6 +13749,7 @@ namespace BotBrain
 					if (RampLaneClear(Obs, Rx, Ry))
 					{
 						BeginCrankSequence(Brain, Obs, Rx, Ry, Id);
+						StartPush(Brain, Obs);
 						StartRampPlan(Brain, Obs, Rx, Ry, RandRange(0.0f, 1.0f) < 0.5f ? 2 : 3, 1, Obs.Pos.Z - 88.0f, true, "ramp-rushes its enemy", Id);
 						return;
 					}
@@ -11651,11 +13762,12 @@ namespace BotBrain
 		// second, while the shooter keeps moving. The rules above put up a wall every 2.5-9 s and a ramp plan every 6-12 s, so most fights were two bots standing and
 		// shooting (iter7/8: median 0 pieces a fight, 3-5% of fights with 5 or more; players' own fights in the replays last ~12 s, end ~2 m apart, and a fifth of them
 		// include a climb of 5 m or more). The pieces go: wall (cover), ramp, ramp with its walls, ... and a wall whenever the bot has just been hit.
-		if (Brain.State == EBotBrainState::Engage && Obs.bHasGun && Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist > 120.0f && Obs.EnemyDist < 1100.0f
-			&& Obs.WoodCount >= 30 && Brain.BuildQueue.empty() && !bHeightCapped && Brain.FightPieces < 30 && Obs.Now >= Brain.NextFightPiece && gTracesFrame <= gTraceBudget)
+		// (2026-12-10 "build more": out to 1800u (was 1100), from 20 materials (was 30), a piece every 0.6-1.3 s (was 0.8-1.8), odds from 0.55 (was 0.45), 40 a fight)
+		if (Brain.State == EBotBrainState::Engage && Obs.bHasGun && Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist > 120.0f && Obs.EnemyDist < (BotOff(8) ? 1100.0f : 1800.0f)
+			&& Obs.BuildMats >= (BotOff(8) ? 30 : 20) && Brain.BuildQueue.empty() && !bHeightCapped && Brain.FightPieces < (BotOff(8) ? 30 : 40) && Obs.Now >= Brain.NextFightPiece && gTracesFrame <= gTraceBudget)
 		{
-			Brain.NextFightPiece = Obs.Now + RandRange(0.8f, 1.8f);
-			const float Odds = (std::min)(0.95f, (0.45f + Skill / 250.0f) * (1.0f + RebootConfig::Get().Bots.BuildGain * Brain.BuildBias) * (1.0f + 0.3f * Brain.ModelAggression));
+			Brain.NextFightPiece = Obs.Now + (BotOff(8) ? RandRange(0.8f, 1.8f) : RandRange(0.6f, 1.3f));
+			const float Odds = (std::min)(0.95f, ((BotOff(8) ? 0.45f : 0.55f) + Skill / 250.0f) * (1.0f + RebootConfig::Get().Bots.BuildGain * Brain.BuildBias) * (1.0f + 0.3f * Brain.ModelAggression));
 
 			if (RandRange(0.0f, 1.0f) < Odds)
 			{
@@ -11669,7 +13781,7 @@ namespace BotBrain
 				}
 				else
 				{
-					StartRampPlan(Brain, Obs, ToEnemyX, ToEnemyY, 1, 1, Obs.Pos.Z - 88.0f, Step == 2 && Obs.WoodCount >= 50, "keeps the build fight going", Id);
+					StartRampPlan(Brain, Obs, ToEnemyX, ToEnemyY, 1, 1, Obs.Pos.Z - 88.0f, Step == 2 && Obs.BuildMats >= 50, "keeps the build fight going", Id);
 				}
 
 				++Brain.FightPieces;
@@ -11681,14 +13793,14 @@ namespace BotBrain
 			return;
 
 		const bool bHurtFighting = (bFighting && (Obs.Health + Obs.Shield) < 85.0f) || bUnderFire;
-		const bool bHiding = (Brain.State == EBotBrainState::Heal || Brain.State == EBotBrainState::Retreat) && Obs.Now - Brain.EnemyLastSeen < 10.0f;
+		const bool bHiding = (Brain.State == EBotBrainState::Heal || Brain.State == EBotBrainState::Retreat) && Obs.Now - Brain.EnemyLastSeen < 10.0f && Obs.Now >= Brain.NoHideUntil;
 
 		// Shot by somebody it cannot see (from round a corner, a roof, a hill): the cover goes up before any heal (DecideHeal waits for it).
 		// Any state, not only a fight, because a bot in a heal or walk state used to take the shot and start healing in the open.
-		const bool bShotBlind = Obs.Now - Brain.HurtAt < 4.0f && !(Obs.bHasEnemy && Obs.bEnemyVisible) && Obs.WoodCount >= 20;
+		const bool bShotBlind = Obs.Now - Brain.HurtAt < 4.0f && !(Obs.bHasEnemy && Obs.bEnemyVisible) && Obs.BuildMats >= 20;
 
 		// shot at from range with wood to spare: wall + ramp (cover and height) instead of a bare wall, more often the better the bot
-		if (bUnderFire && Brain.State == EBotBrainState::Engage && Obs.bHasGun && Obs.EnemyDist > 500.0f && Obs.WoodCount >= 40 && Obs.Now >= Brain.NextRampPlan && !bHeightCapped
+		if (bUnderFire && Brain.State == EBotBrainState::Engage && Obs.bHasGun && Obs.EnemyDist > 500.0f && Obs.BuildMats >= (BotOff(8) ? 40 : 30) && Obs.Now >= Brain.NextRampPlan && !bHeightCapped
 			&& RandRange(0.0f, 1.0f) < (0.3f + Skill / 180.0f) * (1.0f + RebootConfig::Get().Bots.BuildGain * Brain.BuildBias) * (1.0f + 0.4f * Brain.ModelAggression)
 			&& gTracesFrame <= gTraceBudget && RampLaneClear(Obs, ToEnemyX, ToEnemyY))
 		{
@@ -11697,7 +13809,7 @@ namespace BotBrain
 			return;
 		}
 
-		if (bHurtFighting || bHiding || bShotBlind || (bFighting && BotRules::StableGate((uint64_t)Id, (uint64_t)(Obs.Now / 2.0f), 8, 0.05)))
+		if (bHurtFighting || bHiding || bShotBlind || (bFighting && BotRules::StableGate((uint64_t)Id, (uint64_t)(Obs.Now / 2.0f), 8, BotOff(8) ? 0.05 : 0.12)))
 		{
 			Action.bBuildWall = true;
 			Action.BuildToward = (bFighting || bUnderFire) ? Obs.EnemyPos : Brain.EnemyLastPos;
@@ -11885,6 +13997,9 @@ namespace BotBrain
 		if (Obs.Now - Brain.ThirdPartyAt > 1.5f || Obs.Now < Brain.NextPeek)
 			return;
 
+		if (!BotOff(32768) && Obs.bHasEnemy && Obs.bEnemyVisible && Obs.bEnemyIsHuman)
+			return; // it has a player in front of it: it keeps looking at them
+
 		if (Brain.State != EBotBrainState::Engage && Brain.State != EBotBrainState::Retreat && Brain.State != EBotBrainState::Heal)
 			return;
 
@@ -11911,7 +14026,8 @@ namespace BotBrain
 	// the third-party glance uses (Apply turns the view there), so the wider look also feeds what it notices.
 	inline void MaybeScanGlance(BotBrainState& Brain, const BotObservation& Obs, int Id)
 	{
-		if (Brain.State != EBotBrainState::Engage || !Obs.bHasEnemy || !Obs.bEnemyVisible || Obs.EnemyDist < 500.0f || Obs.Now < Brain.PeekUntil + 0.3f)
+		if (Brain.State != EBotBrainState::Engage || !Obs.bHasEnemy || !Obs.bEnemyVisible || Obs.EnemyDist < 500.0f || Obs.Now < Brain.PeekUntil + 0.3f
+			|| (!BotOff(32768) && Obs.bEnemyIsHuman))
 			return;
 
 		if (Brain.NextScanGlance <= 0.0f || Obs.Now - Brain.StateSince < 1.0f)
@@ -11932,9 +14048,237 @@ namespace BotBrain
 		Brain.NextPeek = (std::max)(Brain.NextPeek, Brain.PeekUntil + 0.5f);
 	}
 
+	// A floor a trap can go on at (X, Y) near the bot's height: a built floor or a building's floor, not the bare landscape (traps need a building piece).
+	inline AActor* TrapFloorAt(const BotObservation& Obs, float X, float Y, FVector& Hit)
+	{
+		UObject* HitActor = nullptr;
+		FVector Point{};
+
+		if (!TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, FVector{ X, Y, Obs.Pos.Z - 40.0f }, FVector{ X, Y, Obs.Pos.Z - 220.0f }, nullptr, nullptr, &HitActor, &Point) || !HitActor)
+			return nullptr;
+
+		if (!IsLiveBuilding((AActor*)HitActor) || !Contains(Lower(((AActor*)HitActor)->GetName()), "floor"))
+			return nullptr;
+
+		Hit = Point;
+		return (AActor*)HitActor;
+	}
+
+	// Traps, the way players used them (the user, 2026-12-11: "make sure they use traps", then "launchpads and other trap types too, not just the spikes"):
+	//  - damage trap (spikes): on the inside of its own wall facing an enemy close by (whoever edits or breaks in walks into it), or on the floor in front of
+	//    it when cornered in a building;
+	//  - cozy campfire: at its feet when hurt and nobody is around (it stands by it for a few seconds);
+	//  - mounted turret: on the floor it holds when an enemy is near and it is falling back, healing or boxed;
+	//  - launch pad: in the storm with the circle far off, or as an escape when badly hurt with an enemy close (it hops onto the pad; the launch handling in
+	//    Decide turns the flight into a skydive);
+	//  - bouncer: a hop up when an enemy has the height, or an escape when badly hurt.
+	inline void MaybeTrap(BotBrainState& Brain, const BotObservation& Obs, BotAction& Action, int Id)
+	{
+		if (Brain.PadJumpAt > 0.0f && Obs.Now >= Brain.PadJumpAt)
+		{
+			Brain.PadJumpAt = 0.0f;
+			Action.bJump = true; // step onto the pad it just put down
+		}
+
+		if (Obs.TrapCount <= 0 || Obs.Now < Brain.NextTrapAt || Obs.MovementMode != 1 || !Brain.BuildQueue.empty() || Brain.bBreaking || Brain.bRampPlan)
+			return;
+
+		Brain.NextTrapAt = Obs.Now + 1.0f;
+
+		auto Choose = [&](int Role, AActor* On, const FVector& At, float Yaw, uint8_t Attach, const char* Why)
+		{
+			Action.bPlaceTrap = true;
+			Action.TrapDef = Obs.TrapByRole[Role];
+			Action.TrapGuid = Obs.TrapGuidByRole[Role];
+			Action.TrapAt = At;
+			Action.TrapYaw = Yaw;
+			Action.TrapOn = On;
+			Action.TrapAttach = Attach;
+			Action.TrapRole = Role;
+			Brain.NextTrapAt = Obs.Now + RandRange(12.0f, 25.0f);
+
+			static int Logged = 0;
+
+			if (++Logged <= 60)
+				LOG_INFO(LogBots, "BotTrap #{} puts down {} on {} ({})", Id, Obs.TrapByRole[Role]->GetName(), On->GetName(), Why);
+		};
+
+		const bool bEnemyRecent = Obs.Now - Brain.EnemyLastSeen < 12.0f && Brain.EnemyLastPos.X != 0.0f;
+		const FVector Foe = Obs.bHasEnemy ? Obs.EnemyPos : Brain.EnemyLastPos;
+		const float Fx = Foe.X - Obs.Pos.X, Fy = Foe.Y - Obs.Pos.Y;
+		const float Fl = (std::max)(std::sqrt(Fx * Fx + Fy * Fy), 1.0f);
+		const float Effective = Obs.Health + Obs.Shield;
+		const bool bFalling = Brain.State == EBotBrainState::Retreat || Brain.State == EBotBrainState::Heal || Brain.BoxedAt > 0.0f;
+		FVector Hit{};
+
+		// an escape when badly hurt with somebody close: a launch pad up and away (it skydives from the top), else a bouncer
+		if (bEnemyRecent && Effective < 55.0f && Dist2D(Obs.Pos, Foe) < 1400.0f && bFalling)
+		{
+			const int Role = Obs.TrapByRole[3] ? 3 : (Obs.TrapByRole[5] ? 5 : 0);
+
+			if (Role)
+			{
+				if (AActor* Floor = TrapFloorAt(Obs, Obs.Pos.X, Obs.Pos.Y, Hit))
+				{
+					Choose(Role, Floor, Hit, Brain.AimYaw, 0, Role == 3 ? "a launch pad to get away" : "a bouncer to get away");
+					Brain.PadJumpAt = Obs.Now + 0.7f;
+					return;
+				}
+			}
+		}
+
+		// a bouncer to take the height from an enemy above
+		if (Obs.TrapByRole[5] && Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyPos.Z - Obs.Pos.Z > 300.0f && Dist2D(Obs.Pos, Obs.EnemyPos) < 1500.0f && Effective > 70.0f)
+		{
+			if (AActor* Floor = TrapFloorAt(Obs, Obs.Pos.X, Obs.Pos.Y, Hit))
+			{
+				Choose(5, Floor, Hit, Brain.AimYaw, 0, "a bouncer to get above the enemy");
+				Brain.PadJumpAt = Obs.Now + 0.7f;
+				return;
+			}
+		}
+
+		// a campfire: hurt and nobody around (in its box healing, or just quietly)
+		if (Obs.TrapByRole[2] && Obs.Health < 75.0f && !(Obs.bHasEnemy && Obs.bEnemyVisible) && (Brain.State == EBotBrainState::Heal || Brain.BoxedAt > 0.0f || Obs.Now - Brain.EnemyLastSeen > 10.0f))
+		{
+			if (AActor* Floor = TrapFloorAt(Obs, Obs.Pos.X, Obs.Pos.Y, Hit))
+			{
+				Choose(2, Floor, Hit, Brain.AimYaw, 0, "a campfire to heal at");
+				Brain.PauseUntil = (std::max)(Brain.PauseUntil, Obs.Now + 5.0f); // sits by it a few seconds
+				return;
+			}
+		}
+
+		// a turret / a damage trap where the enemy will come in
+		if (bEnemyRecent && Dist2D(Obs.Pos, Foe) < 1800.0f)
+		{
+			if (Obs.TrapByRole[4] && (bFalling || Brain.State == EBotBrainState::Engage))
+			{
+				if (AActor* Floor = TrapFloorAt(Obs, Obs.Pos.X, Obs.Pos.Y, Hit))
+				{
+					Choose(4, Floor, Hit, std::atan2(Fy, Fx) * RadToDeg, 0, "a turret on the floor it holds");
+					return;
+				}
+			}
+
+			if (Obs.TrapByRole[1] && Dist2D(Obs.Pos, Foe) < 1500.0f)
+			{
+				for (auto Piece : Brain.BuiltPieces)
+				{
+					if (!PieceAlive(Piece) || !IsPieceKind(Piece->ClassPrivate, PieceWall))
+						continue;
+
+					FVector Origin{}, Extent{};
+
+					if (!ActorBounds(Piece, Origin, Extent))
+						continue;
+
+					const float Px = Origin.X - Obs.Pos.X, Py = Origin.Y - Obs.Pos.Y;
+					const float Pl = (std::max)(std::sqrt(Px * Px + Py * Py), 1.0f);
+
+					if (Pl > 320.0f || (Px * Fx + Py * Fy) / (Pl * Fl) < 0.5f || std::fabs(Origin.Z - Obs.Pos.Z) > 250.0f)
+						continue;
+
+					// on the bot's side of the wall, facing in
+					const FVector At{ Origin.X - Px / Pl * 25.0f, Origin.Y - Py / Pl * 25.0f, Origin.Z };
+					Choose(1, Piece, At, std::atan2(-Py, -Px) * RadToDeg, 1, "inside its wall, facing the enemy");
+					return;
+				}
+
+				// cornered in a building (falling back, or healing): on the floor a step towards them
+				if (bFalling)
+				{
+					if (AActor* Floor = TrapFloorAt(Obs, Obs.Pos.X + Fx / Fl * 220.0f, Obs.Pos.Y + Fy / Fl * 220.0f, Hit))
+					{
+						Choose(1, Floor, Hit, std::atan2(Fy, Fx) * RadToDeg, 0, "on the floor between it and the enemy");
+						return;
+					}
+				}
+			}
+		}
+
+		// a launch pad: in the storm with the circle far off
+		if (Obs.TrapByRole[3] && Obs.bZoneKnown && !Obs.bHasEnemy)
+		{
+			const float Out = Dist2D(Obs.Pos, Obs.ZoneCenter) - Obs.ZoneRadius;
+
+			if (Out > 1500.0f)
+			{
+				if (AActor* Floor = TrapFloorAt(Obs, Obs.Pos.X, Obs.Pos.Y, Hit))
+				{
+					Choose(3, Floor, Hit, Brain.AimYaw, 0, "a launch pad to fly to the circle");
+					Brain.PadJumpAt = Obs.Now + 0.7f;
+				}
+			}
+		}
+	}
+
 	inline BotAction Decide(BotBrainState& Brain, const BotObservation& Obs, int Id)
 	{
 		BotAction Action;
+
+		// Thrown into the sky (a rift teleports the pawn straight up, a launch pad flings it): a player skydives and opens the glider. The bot stayed in its
+		// ground state, fell like after a jump and died of the fall (the user's match of 2026-12-11). Seen as a big climb since the last decision while
+		// off the ground: hand it to the bus-jump skydive (ground trace, glider at the usual height, steering to a landing spot).
+		// A launch pad flings it up fast but not in one jump: note the climb, and skydive once it starts to come down (forcing the skydive at once would cut
+		// the launch short).
+		const bool bAirState = Brain.State == EBotBrainState::Skydive || Brain.State == EBotBrainState::Glide || Brain.State == EBotBrainState::Idle;
+		const float SinceLast = Obs.Now - Brain.LastDecisionTime;
+		const float Rise = Obs.Pos.Z - Brain.LastDecisionPos.Z;
+
+		if (Obs.MovementMode == 1 || bAirState)
+			Brain.LaunchSeenAt = 0.0f;
+		else if (Brain.LastDecisionTime > 0.0f && SinceLast > 0.02f && SinceLast < 1.0f && Rise > 200.0f && Rise / SinceLast > 1800.0f && Brain.LaunchSeenAt <= 0.0f)
+			Brain.LaunchSeenAt = Obs.Now;
+
+		const bool bLaunchTop = Brain.LaunchSeenAt > 0.0f && Obs.Now - Brain.LaunchSeenAt < 8.0f && Rise <= 0.0f;
+
+		bool bThrown = !bAirState && Obs.MovementMode != 1 && Brain.LastDecisionTime > 0.0f && SinceLast < 1.0f && (Rise > 700.0f || bLaunchTop);
+
+		// A bouncer (or a launch pad from low ground) lifts it a little: that is a hop, not a skydive. Only when the ground is well below does it open up.
+		if (bThrown)
+		{
+			FVector Below{};
+
+			if (TraceBlocked(Obs.SelfPawn, Obs.SelfWeapon, Obs.Pos, FVector{ Obs.Pos.X, Obs.Pos.Y, Obs.Pos.Z - 2200.0f }, nullptr, nullptr, nullptr, &Below))
+			{
+				bThrown = false;
+				Brain.LaunchSeenAt = 0.0f;
+			}
+		}
+
+		if (bThrown)
+		{
+			Brain.LaunchSeenAt = 0.0f;
+			FVector Land = Obs.Pos;
+
+			if (Brain.bHasTarget && Dist2D(Brain.Target, Obs.Pos) < 9000.0f && Brain.TargetKind != EBotTarget::Harvest)
+				Land = Brain.Target;
+			else if (Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius * 0.6f)
+			{
+				const float Zx = Obs.ZoneCenter.X - Obs.Pos.X, Zy = Obs.ZoneCenter.Y - Obs.Pos.Y;
+				const float Zl = (std::max)(std::sqrt(Zx * Zx + Zy * Zy), 1.0f);
+				const float Go = (std::min)(Zl - Obs.ZoneRadius * 0.5f, 6000.0f);
+				Land = FVector{ Obs.Pos.X + Zx / Zl * Go, Obs.Pos.Y + Zy / Zl * Go, Obs.Pos.Z };
+			}
+
+			Brain.State = EBotBrainState::Idle; // so SetState logs the transition
+			SetState(Brain, EBotBrainState::Skydive, Obs.Now, Id);
+			Brain.Target = Land;
+			Brain.bHasTarget = true;
+			Brain.bHaveGroundZ = false;
+			Brain.NextGroundTraceTime = 0.0f;
+			Brain.RoofChest = nullptr;
+
+			static int Launched = 0;
+
+			if (++Launched <= 30)
+				LOG_INFO(LogBots, "BotRift #{} was thrown {:.0f}u up (rift or launch pad): skydives to ({:.0f}, {:.0f})", Id, Obs.Pos.Z - Brain.LastDecisionPos.Z, Land.X, Land.Y);
+
+			Brain.LastDecisionPos = Obs.Pos;
+			Brain.LastDecisionTime = Obs.Now;
+			return Action;
+		}
 
 		// Breaking out of a self-made box takes priority over the hit reaction: a bot that keeps
 		// getting shot while boxed must not keep re-arming "box up" and forget to leave.
@@ -11954,6 +14298,8 @@ namespace BotBrain
 			MaybeThirdPartyPeek(Brain, Obs, Action, Id);
 			MaybeScanGlance(Brain, Obs, Id);
 		}
+
+		MaybeTrap(Brain, Obs, Action, Id);
 
 		// A badly hurt bot with a quad nearby drives off instead of fighting to the death.
 		if (!Brain.RideVehicle && Obs.bHasEnemy && Obs.Health + Obs.Shield < 45.0f
@@ -12068,6 +14414,9 @@ namespace BotBrain
 				if (!Why && Obs.bHeardSound && Obs.SoundTime > Brain.IgnoredAt && Dist2D(Obs.SoundPos, Obs.Pos) < 1500.0f)
 					Why = "fired close by";
 
+				if (!Why && Brain.ShotAtAt > Brain.IgnoredAt)
+					Why = "shot at it";
+
 				// let go while it had nothing to fight with: now it has
 				if (!Why && Obs.bEnemyVisible && Obs.bHasGun && Brain.bIgnoredUnarmed)
 					Why = "has a gun now";
@@ -12136,12 +14485,11 @@ namespace BotBrain
 				&& !(Obs.bZoneKnown && Dist2D(Brain.EnemyLastPos, Obs.ZoneCenter) > Obs.ZoneRadius - 300.0f))
 			{
 				Brain.NextLostHunt = Obs.Now + 10.0f;
+				ClearGoal(Brain);
 				Brain.Target = Brain.EnemyLastPos;
 				Brain.TargetKind = EBotTarget::Investigate;
 				Brain.bHasTarget = true;
 				Brain.TargetPickedAt = Obs.Now;
-				Brain.NavPath.clear();
-				Brain.bNavWanted = false;
 
 				static int LostLogs = 0;
 
@@ -12156,12 +14504,11 @@ namespace BotBrain
 				&& !(Obs.bZoneKnown && Dist2D(Brain.EnemyLastPos, Obs.ZoneCenter) > Obs.ZoneRadius - 300.0f))
 			{
 				Brain.NextGrudgeHunt = Obs.Now + 15.0f;
+				ClearGoal(Brain);
 				Brain.Target = Brain.EnemyLastPos;
 				Brain.TargetKind = EBotTarget::Investigate;
 				Brain.bHasTarget = true;
 				Brain.TargetPickedAt = Obs.Now;
-				Brain.NavPath.clear();
-				Brain.bNavWanted = false;
 
 				static int Logged = 0;
 
@@ -12169,7 +14516,7 @@ namespace BotBrain
 					LOG_INFO(LogBots, "BotAware #{} goes back for the enemy it was fighting ({:.0f}u to where it last saw them, {:.0f}s ago)", Id, Dist2D(Obs.Pos, Brain.EnemyLastPos), Obs.Now - Brain.EnemyLastSeen);
 			}
 
-			const bool bProvoked = Obs.Now - Brain.HurtAt < 10.0f || bCloseHuman || bGrudge
+			const bool bProvoked = Obs.Now - Brain.HurtAt < 10.0f || Obs.Now - Brain.ShotAtAt < 10.0f || bCloseHuman || bGrudge
 				|| (Obs.bHasEnemy && Obs.EnemyDist < 450.0f && (Obs.bHasGun || Obs.EnemyWeaponScore > 30.0f) && (Brain.Aggression > 0.25f || Governor > 0.5f));
 
 			if (bCloseHuman && !(Obs.bHasEnemy && Obs.Now - Brain.HurtAt < 10.0f))
@@ -12200,7 +14547,11 @@ namespace BotBrain
 			const bool bGunFirst = !Obs.bHasGun && Obs.bHasPickup && Obs.bPickupIsGun && Obs.bHasEnemy && Obs.EnemyDist > 250.0f
 				&& Dist2D(Obs.Pos, Obs.PickupPos) < (std::min)(Obs.EnemyDist, 1000.0f);
 
-			if (!bGunFirst && (!Brain.bBreaking || bEnemyAtHand) && Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist < (bProvoked ? EngageRange : Range) && Obs.MovementMode == 1 && (bProvoked || Obs.Now >= Brain.IgnoreUntil))
+			// (deep in the storm DecideEngage gives up a fight past 8 m unless shots are being traded: starting one there only flickered)
+			const bool bStormNoStart = !BotOff(32768) && Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius + 1500.0f
+				&& Obs.EnemyDist > 800.0f && Obs.Now - Brain.HurtAt > 4.0f && Obs.Now - Brain.ShotAtAt > 4.0f;
+
+			if (!bGunFirst && !bStormNoStart && !LeaveUnarmed(Brain, Obs) && (!Brain.bBreaking || bEnemyAtHand) && Obs.bHasEnemy && Obs.bEnemyVisible && Obs.EnemyDist < (bProvoked ? EngageRange : Range) && Obs.MovementMode == 1 && (bProvoked || Obs.Now >= Brain.IgnoreUntil))
 			{
 				Brain.EnemyLastPos = Obs.EnemyPos;
 				Brain.EnemyLastSeen = Obs.Now;
@@ -12216,8 +14567,7 @@ namespace BotBrain
 					DecideEngage(Brain, Obs, Action, Id);
 				}
 			}
-			else if (Obs.bNeedsHeal && Obs.MovementMode == 1 && !(Obs.bHasEnemy && Obs.EnemyDist < 1200.0f)
-				&& !(Obs.bZoneKnown && Dist2D(Obs.Pos, Obs.ZoneCenter) > Obs.ZoneRadius - StormMargin()))
+			else if (Obs.bNeedsHeal && Obs.MovementMode == 1 && CanStartHeal(Brain, Obs, false))
 			{
 				SetState(Brain, EBotBrainState::Heal, Obs.Now, Id);
 				DecideHeal(Brain, Obs, Action, Id);
@@ -12231,6 +14581,12 @@ namespace BotBrain
 		}
 
 		case EBotBrainState::Engage:
+			if (LeaveUnarmed(Brain, Obs))
+			{
+				SetState(Brain, EBotBrainState::Ground, Obs.Now, Id);
+				break;
+			}
+
 			DecideEngage(Brain, Obs, Action, Id);
 			break;
 
@@ -12243,9 +14599,12 @@ namespace BotBrain
 			break;
 		}
 
-		MaybeStartCrank(Brain, Obs, Id);
-		MaybeBuild(Brain, Obs, Action, Id);
-		StepRampPlan(Brain, Obs, Action, Id);
+		if (!MaybeRocket(Brain, Obs, Action, Id))
+		{
+			MaybeStartCrank(Brain, Obs, Id);
+			MaybeBuild(Brain, Obs, Action, Id);
+			StepRampPlan(Brain, Obs, Action, Id);
+		}
 
 		// Extreme trial diagnostics: only on in -BOT_TEST runs, kept in the code for future experiments.
 		if (gBotDiag && Obs.Now >= Brain.NextDiagAt)
@@ -12259,6 +14618,22 @@ namespace BotBrain
 				Obs.BestCloseGunDef != nullptr ? 1 : 0, Obs.BestLongGunDef != nullptr ? 1 : 0,
 				Action.bBuildWall ? 1 : 0, Brain.bRampPlan ? 1 : 0, (Action.bAttackRanged || Action.bAttackMelee) ? 1 : 0,
 				Brain.PushBias, Brain.BuildBias, Brain.ModelAggression, Brain.Tempo);
+		}
+
+		// Players hop now and then while running, some all the time, some never.
+		if (!BotOff(4096) && Brain.State == EBotBrainState::Ground && Obs.MovementMode == 1 && !Obs.bHasEnemy && !Brain.bRampPlan && Brain.BuildQueue.empty()
+			&& Action.bDriveXY && !Action.bStop && Action.Speed > 300.0f && Brain.bHasTarget && Dist2D(Obs.Pos, Brain.Target) > 700.0f)
+		{
+			if (Brain.HopEvery < 0.0f)
+				Brain.HopEvery = RandRange(0.0f, 1.0f) < 0.3f ? 0.0f : RandRange(4.0f, 18.0f);
+
+			if (Brain.HopEvery > 0.0f && Obs.Now >= Brain.NextHopAt)
+			{
+				if (Brain.NextHopAt > 0.0f && Obs.Now - Brain.NextHopAt < 1.0f) // (not the moment it sets off)
+					Action.bJump = true;
+
+				Brain.NextHopAt = Obs.Now + Brain.HopEvery * RandRange(0.5f, 1.5f);
+			}
 		}
 
 		Brain.LastDecisionPos = Obs.Pos;
@@ -12294,308 +14669,84 @@ namespace BotBrain
 		Brain.PrevBusDist = 1e9f;
 		Brain.JumpAt = -1.0f;
 
-		// counts are per match; clear them when the bus starts a new round
+		// Who drops where is decided by named place (BotRules::Places), not by the map's sublevels with a cap of 8 each: Tilted gets 18-28 of 99,
+		// the other popular towns about 7, the rest a couple (the user, 2026-12-13: "tilted should have at least 15-30").
+		static std::vector<double> Shares;
+		static std::vector<int> Counts;
 		{
 			static int LastListens = -1;
 
 			if (LastListens != Globals::AmountOfListens)
 			{
 				LastListens = Globals::AmountOfListens;
-				gLandingCount.clear();
+				Shares.clear();
+				Counts.clear();
+				gDropBuildings.clear();
+				gBuildingClaims.clear();
 			}
 		}
 
-		// Central POIs are more likely to stay inside the circle, so they take more bots; outer roads still get a few
-		// so the whole island populates. The centre is derived from the POIs themselves, not hardcoded.
-		FVector MapCenter{};
+		int PlaceCount = 0;
+		const auto* Places = BotRules::Places(PlaceCount);
 
-		if (!gPois.empty())
+		if (Shares.empty())
 		{
-			float Cx = 0.0f, Cy = 0.0f;
+			std::vector<double> Off;
 
-			for (const auto& Poi : gPois) { Cx += Poi.Center.X; Cy += Poi.Center.Y; }
+			for (int i = 0; i < PlaceCount; ++i)
+				Off.push_back(OffRoute(FVector{ Places[i].X, Places[i].Y, 0.0f }));
 
-			MapCenter = FVector{ Cx / (float)gPois.size(), Cy / (float)gPois.size(), 0.0f };
+			Shares = BotRules::PlaceShares(RandRange(0.0f, 1.0f), Off);
 		}
 
-		// Density sets how many bots a POI can take. Tilted/Loot Lake/Dusty/Salty get roughly
-		// three times the crowd of a secondary town, and centrality still matters for rotations.
-		auto Capacity = [&](int i) -> int {
-			const float D = Dist2D(gPois[i].Center, MapCenter);
-			const float Centrality = D < 40000.0f ? 1.6f : D < 70000.0f ? 1.0f : 0.6f;
-			// at most 8 bots per POI: the big towns' capacity (containers / 3 x centrality x popularity) never bound, so Diner and City drew 8-13 bots each and 42-46 of 98 deaths
-			// came within a minute of landing (iter21-23). A hot drop is still a hot drop at 8.
-			return (std::min)(8, (int)((std::max)(2.0f, (float)(std::max)(4, gPois[i].Count / 3) * Centrality * gPois[i].PopWeight)));
+		const int Picked = BotRules::PickPlace(Shares, Counts, []() { return (double)RandRange(0.0f, 1.0f); });
+
+		auto PlaceAt = [&](const FVector& Spot) -> int {
+			for (int i = 0; i < PlaceCount; ++i)
+			{
+				if (Dist2D(Spot, FVector{ Places[i].X, Places[i].Y, 0.0f }) < Places[i].Radius)
+					return i;
+			}
+
+			return -1;
 		};
 
-		auto Landed = [&](int i) -> int {
-			auto Found = gLandingCount.find(gPois[i].Name);
-			return Found != gLandingCount.end() ? Found->second : 0;
-		};
+		// a chest of the place (for "somewhere else": one outside every named place)
+		std::vector<size_t> Spots;
 
-		// Weighted draw: within the POIs that still have room, the popular ones really do get more
-		// bots instead of every town having the same chance irrespective of its size.
-		auto WeightedPoi = [&](const std::vector<int>& Choices, float Bias) -> int {
-			double Total = 0.0;
-			std::vector<double> Weights;
-
-			for (int i : Choices)
-			{
-				// Players drop where the bus actually flies over, not just at the biggest town on
-				// the far side of the island. A POI right under the route gets a strong bonus that
-				// falls off with distance from it; density still breaks ties between route towns.
-				const double Route = OffRoute(gPois[i].Center);
-				const double RouteBonus = 1.0 + 3.0 * std::exp(-Route / 12000.0);
-				const double W = (gPois[i].PopWeight * Bias + 0.15)
-					* (1.0 + (double)(std::max)(0, gPois[i].ChestCount) / 20.0) * RouteBonus;
-				Weights.push_back(W);
-				Total += W;
-			}
-
-			if (Total <= 0.0 || Choices.empty())
-				return Choices.empty() ? -1 : Choices[rand() % Choices.size()];
-
-			double Roll = (double)RandRange(0.0f, 1.0f) * Total;
-
-			for (size_t k = 0; k < Choices.size(); ++k)
-			{
-				Roll -= Weights[k];
-
-				if (Roll <= 0.0)
-					return Choices[k];
-			}
-
-			return Choices.back();
-		};
-
-		// Sublevels stream in lazily: Retail Row's containers were not scanned until after all
-		// 99 bots had picked a landing spot on 2026-11-29, so it got zero visitors. Add the fixed
-		// town positions as temporary POIs until the real ones are discovered.
+		for (size_t i = 0; i < gChests.size(); ++i)
 		{
-			int AnchorCount = 0;
-			const auto* Anchors = BotRules::PopAnchors(AnchorCount);
-
-			for (int a = 0; a < AnchorCount; ++a)
-			{
-				bool bKnown = false;
-
-				for (size_t i = 0; i < gPois.size() && !bKnown; ++i)
-				{
-					const double Dx = gPois[i].Center.X - Anchors[a].X;
-					const double Dy = gPois[i].Center.Y - Anchors[a].Y;
-
-					if (gPois[i].Count >= 6 && Dx * Dx + Dy * Dy <= 6000.0 * 6000.0)
-						bKnown = true;
-				}
-
-				if (bKnown)
-					continue;
-
-				BotPoi Anchor;
-				Anchor.Name = Anchors[a].Name;
-				Anchor.Center = FVector{ (float)Anchors[a].X, (float)Anchors[a].Y, 0.0f };
-				Anchor.Count = 12;
-				Anchor.ChestCount = 12;
-				Anchor.PopWeight = (float)Anchors[a].Tier;
-				Anchor.bAnchor = true;
-				gPois.push_back(Anchor);
-			}
+			if (Picked < PlaceCount ? Dist2D(gChests[i], FVector{ Places[Picked].X, Places[Picked].Y, 0.0f }) < Places[Picked].Radius : PlaceAt(gChests[i]) == -1)
+				Spots.push_back(i);
 		}
 
-		std::vector<int> AllChoices;
+		const char* Name = Picked < PlaceCount ? Places[Picked].Name : "elsewhere";
 
-		for (size_t i = 0; i < gPois.size(); ++i)
+		if (!Spots.empty())
 		{
-			if (gPois[i].Count >= 6)
-				AllChoices.push_back((int)i);
+			// three in four pick a building nobody has picked yet
+			std::vector<size_t> Free;
+
+			for (size_t i : Spots)
+			{
+				if (i < gChestBuilding.size() && !gDropBuildings.contains(gChestBuilding[i]))
+					Free.push_back(i);
+			}
+
+			const auto& From = !BotOff(128) && !Free.empty() && RandRange(0.0f, 1.0f) < 0.75f ? Free : Spots;
+			const size_t Chosen = From[rand() % From.size()];
+			Brain.LandingTarget = gChests[Chosen];
+
+			if (Chosen < gChestBuilding.size())
+				gDropBuildings.insert(gChestBuilding[Chosen]);
 		}
-
-		std::vector<int> PoiChoices = AllChoices;
-
-		// bots land close to the bus's route so they are easy to follow: POIs within 30000 units of it, else the nearest few
-		if (BusYaw < 1e8f && !PoiChoices.empty())
-		{
-			std::vector<int> Near;
-			int NearestPoi = PoiChoices[0];
-
-			for (int Poi : PoiChoices)
-			{
-				if (OffRoute(gPois[Poi].Center) < OffRoute(gPois[NearestPoi].Center))
-					NearestPoi = Poi;
-
-				if (OffRoute(gPois[Poi].Center) <= 45000.0f)
-					Near.push_back(Poi);
-			}
-
-			PoiChoices = Near.empty() ? std::vector<int>{ NearestPoi } : Near;
-		}
-
-		int Poi = -1;
-
-		// A quarter of the lobby drops well off the bus line, the way real players do. Without
-		// this a chest-rich town the bus never passes (Retail Row on 2026-11-29) gets zero bots
-		// even when the route POIs are not full yet.
-		if (BusYaw < 1e8f && BotRules::ShouldDropOffRoute(RandRange(0.0f, 1.0f)))
-		{
-			std::vector<int> OffOpen;
-
-			for (int Candidate : AllChoices)
-			{
-				if (OffRoute(gPois[Candidate].Center) <= 45000.0f)
-					continue;
-
-				if (Landed(Candidate) < Capacity(Candidate))
-					OffOpen.push_back(Candidate);
-			}
-
-			if (!OffOpen.empty())
-				Poi = WeightedPoi(OffOpen, 1.0f);
-
-			// The sublevels stream in lazily: on 2026-11-29 Retail Row's POI only appeared after
-			// every bot had already chosen a landing spot, so it got zero bots. Use the fixed town
-			// anchors for the off-route share until the real chests have been scanned.
-			if (Poi == -1)
-			{
-				int AnchorCount = 0;
-				const auto* Anchors = BotRules::PopAnchors(AnchorCount);
-				std::vector<int> AnchorChoices;
-				double AnchorTotal = 0.0;
-
-				for (int a = 0; a < AnchorCount; ++a)
-				{
-					if (OffRoute(FVector{ (float)Anchors[a].X, (float)Anchors[a].Y, 0.0f }) <= 45000.0f)
-						continue;
-
-					// already discovered as a real POI: let the normal path handle it
-					bool bKnown = false;
-
-					for (size_t i = 0; i < gPois.size() && !bKnown; ++i)
-					{
-						const double Dx = gPois[i].Center.X - Anchors[a].X;
-						const double Dy = gPois[i].Center.Y - Anchors[a].Y;
-
-						if (gPois[i].Count >= 6 && Dx * Dx + Dy * Dy <= 6000.0 * 6000.0)
-							bKnown = true;
-					}
-
-					const std::string Key = std::string("anchor:") + Anchors[a].Name;
-					auto Found = gLandingCount.find(Key);
-					const int Already = Found != gLandingCount.end() ? Found->second : 0;
-
-					if (bKnown || Already >= (int)(Anchors[a].Tier * 4.0))
-						continue;
-
-					AnchorChoices.push_back(a);
-					AnchorTotal += Anchors[a].Tier;
-				}
-
-				if (!AnchorChoices.empty())
-				{
-					double Roll = (double)RandRange(0.0f, 1.0f) * AnchorTotal;
-					int Chosen = AnchorChoices.back();
-
-					for (int a : AnchorChoices)
-					{
-						Roll -= Anchors[a].Tier;
-
-						if (Roll <= 0.0) { Chosen = a; break; }
-					}
-
-					const auto& A = Anchors[Chosen];
-					Brain.LandingTarget = PickWanderPoint(FVector{ (float)A.X, (float)A.Y, 0.0f }, 2500.0f);
-					const std::string Key = std::string("anchor:") + A.Name;
-					++gLandingCount[Key];
-					LOG_INFO(LogBots, "BotBrain #{} will land at anchor '{}' ({:.0f}, {:.0f}) (POI sublevel not streamed in yet)", Id, A.Name, Brain.LandingTarget.X, Brain.LandingTarget.Y);
-					return;
-				}
-			}
-		}
-
-		if (Poi == -1 && !PoiChoices.empty())
-		{
-			// big POIs take more bots than small ones (about one bot per three chests, at least four), and a full POI is skipped while others have room
-			std::vector<int> Open;
-
-			for (int Candidate : PoiChoices)
-			{
-				const int Room = Capacity(Candidate);
-
-				if (Landed(Candidate) < Room)
-					Open.push_back(Candidate);
-			}
-
-			if (Open.empty())
-			{
-				// every POI along the route is full: take any POI on the map that still has room, else the least crowded one
-				int Least = -1;
-
-				for (size_t i = 0; i < gPois.size(); ++i)
-				{
-					if (gPois[i].Count < 6)
-						continue;
-
-					if (Landed((int)i) < Capacity((int)i))
-						Open.push_back((int)i);
-
-					if (Least == -1 || Landed((int)i) < Landed(Least))
-						Least = (int)i;
-				}
-
-				if (Open.empty() && Least != -1)
-					Open.push_back(Least);
-			}
-
-			// a small share deliberately drops at the edge of the map so the outer POIs are not empty
-			if (RandRange(0.0f, 1.0f) < 0.15f)
-			{
-				std::vector<int> Outer;
-
-				for (int Candidate : Open)
-					if (Dist2D(gPois[Candidate].Center, MapCenter) >= 70000.0f) Outer.push_back(Candidate);
-
-				if (!Outer.empty()) Poi = WeightedPoi(Outer, 0.4f);
-			}
-
-			if (Poi == -1)
-				Poi = WeightedPoi(Open.empty() ? PoiChoices : Open, 1.0f);
-		}
-
-		if (Poi != -1 && Poi < (int)gPois.size())
-		{
-			++gLandingCount[gPois[Poi].Name];
-			LOG_INFO(LogBots, "BotDrop: '{}' now has {} bots (capacity {}, density {:.2f})", gPois[Poi].Name, Landed(Poi), Capacity(Poi), gPois[Poi].PopWeight);
-
-			// A fixed anchor has no scanned chest list yet: aim for the town centre instead of a
-			// random chest somewhere else on the map.
-			if (gPois[Poi].bAnchor)
-			{
-				Brain.LandingTarget = PickWanderPoint(gPois[Poi].Center, 2500.0f);
-				LOG_INFO(LogBots, "BotBrain #{} will land at anchor '{}' ({:.0f}, {:.0f}) (POI sublevel not streamed in yet)", Id, gPois[Poi].Name, Brain.LandingTarget.X, Brain.LandingTarget.Y);
-				return;
-			}
-
-			std::vector<size_t> InPoi;
-
-			for (size_t i = 0; i < gChests.size(); ++i)
-			{
-				if (gChestPoi[i] == Poi)
-					InPoi.push_back(i);
-			}
-
-			if (!InPoi.empty())
-			{
-				Brain.LandingTarget = gChests[InPoi[rand() % InPoi.size()]];
-				LOG_INFO(LogBots, "BotBrain #{} will land at POI '{}' ({:.0f}, {:.0f})", Id, gPois[Poi].Name, Brain.LandingTarget.X, Brain.LandingTarget.Y);
-				return;
-			}
-		}
-
-		if (!gChests.empty())
-			Brain.LandingTarget = gChests[rand() % gChests.size()];
+		else if (Picked < PlaceCount) // its sublevels have not streamed in, so no chests are known there yet
+			Brain.LandingTarget = PickWanderPoint(FVector{ Places[Picked].X, Places[Picked].Y, 0.0f }, Places[Picked].Radius * 0.6f);
 		else
-			Brain.LandingTarget = PickWanderPoint(BusLocation, 15000.0f);
+			Brain.LandingTarget = !gChests.empty() ? gChests[rand() % gChests.size()] : PickWanderPoint(BusLocation, 15000.0f);
 
-		LOG_INFO(LogBots, "BotBrain #{} will land at ({:.0f}, {:.0f}) (no POI data)", Id, Brain.LandingTarget.X, Brain.LandingTarget.Y);
+		LOG_INFO(LogBots, "BotDrop #{}: {} (number {} there) at ({:.0f}, {:.0f}), {:.0f} off the bus line, {} chests known there", Id, Name, Counts[Picked],
+			Brain.LandingTarget.X, Brain.LandingTarget.Y, OffRoute(Brain.LandingTarget), (int)Spots.size());
 	}
 
 	// Called every tick while the bus flies. True when the bot should leave now: close enough to its landing target to reach it
@@ -13132,11 +15283,45 @@ namespace BotBrain
 				return false;
 			}
 
+			// The chest is right underneath, under a roof or floor the pickaxe can break: a player smashes through and drops in. Before, the bot
+			// stood on the roof, "arrived" (arrival is measured flat), failed, picked the same chest again and stood there: iter37 had bots frozen
+			// for 6 s+ on roofs over chests (the struggle plans then never moved them).
+			// Only a real roof or floor right under its feet, with the chest about one storey down: the first version also smashed car crushers, conveyor belts
+			// and awnings over chests up to 1200u below (the user, 2026-12-11: "still random pickaxing").
+			AActor* Floor = Blocker ? (AActor*)Blocker : nullptr;
+			const std::string FloorName = Floor ? Lower(Floor->GetName()) : std::string();
+			const bool bFloorPiece = Contains(FloorName, "roof") || Contains(FloorName, "floor") || FloorName.rfind("pbwa_", 0) == 0;
+			const bool bWallPiece = Contains(FloorName, "wall") || Contains(FloorName, "arch") || FloorName.rfind("pbwa_", 0) == 0;
+			const float FloorZ = Floor ? Floor->GetActorLocation().Z : 0.0f;
+			const bool bUnderneath = There.Z < Here.Z - 120.0f && Here.Z - There.Z < 520.0f && Flat < 300.0f && bFloorPiece && FloorZ > There.Z && FloorZ < Here.Z + 20.0f;
+			const bool bBehindWall = HeightGap < 150.0f && Flat < 340.0f && bWallPiece;
+			const int64_t Key = ChestKey(There);
+
+			if (Brain.ChestDigKey != Key)
+			{
+				Brain.ChestDigKey = Key;
+				Brain.ChestDigs = 0;
+			}
+
+			if ((bUnderneath || bBehindWall) && Floor && Brain.ChestDigs < 2 && PickaxeCanDamage(Floor) && (!bUnderneath || Floor->GetActorLocation().Z < Here.Z + 60.0f))
+			{
+				++Brain.ChestDigs;
+				Brain.ChestFloorPiece = Floor;
+				Brain.ChestFloorAt = Now;
+				Brain.bHasTarget = false;
+
+				if (++gChestOutcomes[bBehindWall ? "at the chest: breaking through the wall to it" : "at the chest: breaking through the floor to it"] <= 12)
+					LOG_INFO(LogBots, "BotChest #{} breaks through {} to the chest ({})", Id, Floor->GetName(), bBehindWall ? "behind interior wall" : "below floor");
+
+				return false;
+			}
+
 			if (++gChestOutcomes["at the chest: something between it and the bot"] <= 12)
 				LOG_INFO(LogBots, "BotChest #{} cannot open {}: no clear line from ({:.0f}, {:.0f}, {:.0f}) to it at ({:.0f}, {:.0f}, {:.0f}) (blocker={})",
 					Id, Chest->GetName(), Here.X, Here.Y, Here.Z, There.X, There.Y, There.Z, BlockerName.empty() ? "height" : BlockerName);
 
 			NoteChestFail(There); // three strikes and every bot leaves this chest alone
+			Brain.VisitedChests.push_back(There); // and this bot does not walk straight back to the same spot to fail again
 			Brain.bHasTarget = false;
 			return false;
 		}
@@ -13197,8 +15382,16 @@ namespace BotBrain
 
 		// The native 0.4 s flight is only part of the ritual: a player stays put through the pickup
 		// animation instead of instantly running to the next item (Syndicate PickupWait).
-		Brain.PickupClaimAt = Now;
-		Brain.PauseUntil = (std::max)(Brain.PauseUntil, Now + 1.5f);
+		// players take ammo and materials on the run and stop only for a moment over a gun or a heal
+		auto Taken = Pickup->GetPrimaryPickupItemEntry();
+		const EBotItemKind Kind = Taken ? GetItemInfo((UObject*)Taken->GetItemDefinition()).Kind : EBotItemKind::Other;
+		const bool bSmall = Kind == EBotItemKind::Ammo || Kind == EBotItemKind::Material || Kind == EBotItemKind::Trap;
+
+		if (BotOff(4096) || !bSmall)
+		{
+			Brain.PickupClaimAt = Now;
+			Brain.PauseUntil = (std::max)(Brain.PauseUntil, Now + (BotOff(4096) ? 1.5f : 0.6f));
+		}
 		++Brain.ItemsPicked;
 		return true;
 	}
@@ -13580,7 +15773,8 @@ namespace BotBrain
 			++Index;
 
 		const FVector Velocity = SeenVelocity(Brain, Index);
-		const float Ahead = (std::min)(Now - Brain.AimTrack[Index].Time, 0.5f) * (0.3f + 0.5f * Skill / 100.0f);
+		// something in the air holds its course: led almost fully, height included
+		const float Ahead = (std::min)(Now - Brain.AimTrack[Index].Time, 0.5f) * (Brain.bAimTargetAirborne ? 0.75f + 0.3f * Skill / 100.0f : 0.3f + 0.5f * Skill / 100.0f);
 		Out = Brain.AimTrack[Index].Pos;
 		Out.X += Velocity.X * Ahead;
 		Out.Y += Velocity.Y * Ahead;
@@ -14018,7 +16212,7 @@ namespace BotBrain
 		auto ShotTarget = Brain.TargetPawn;
 		float ShotYaw = Brain.AimYaw, ShotPitch = Brain.AimPitch, Pellets = 1.0f;
 
-		if (ShotTarget && ShotTarget->IsValidLowLevel() && !ShotTarget->IsActorBeingDestroyed())
+		if (ShotTarget && ShotTarget->IsValidLowLevel() && !ShotTarget->IsActorBeingDestroyed() && ShotTarget->GetHealth() > 0.0f)
 			bHit = ResolveShot(Brain, Pawn, ShotTarget, Info, bHead, &ShotYaw, &ShotPitch, &Pellets);
 
 		// the bullet has to get there: a wall (built or not) between the two stops it, whatever the aim says
@@ -14054,8 +16248,9 @@ namespace BotBrain
 
 		if (Info.bShotgun)
 			Damage *= Pellets * (Distance < 500.0f ? 1.0f : (Distance < 1000.0f ? 0.6f : 0.25f));
-		else if (bHead)
-			Damage *= Info.bSniper ? 2.5f : 1.75f; // a headshot: a rifle's is about 1.5 to 2 times, a sniper's 2.5
+
+		if (bHead)
+			Damage *= Info.bShotgun ? 1.5f : (Info.bSniper ? 2.5f : 1.75f); // headshots apply to shotguns too (1.5x), rifles 1.75x, snipers 2.5x
 
 		// what the game keeps on a pawn that has just fired (other players' animation uses it to hold the shooting pose)
 		{
@@ -14117,6 +16312,11 @@ namespace BotBrain
 					SendHitCue(ShotTarget, Pawn, Damage, bHead, After <= 0.0f, false);
 				}
 			}
+
+			// a shotgun hit that leaves them weak: swap straight to the faster gun and finish them before they heal or box up, instead of waiting out the
+			// pump (the sweaty build-fight reference, 2026-12-11: "a clean shotgun hit is paired with an immediate swap to a fast-firing SMG or AR")
+			if (Info.bShotgun && Before - Damage > 0.0f && Before - Damage < 100.0f)
+				Brain.FollowUpUntil = UGameplayStatics::GetTimeSeconds(GetWorld()) + 1.6f;
 		}
 
 		{
@@ -14140,6 +16340,197 @@ namespace BotBrain
 				Id, Brain.Shots, Distance, bHit, bHead, bHit ? Damage : 0.0f, Before, After, Ammo, GetActorYaw(Pawn), Brain.AimYaw, ShotYaw, Brain.FaceYaw, Brain.AimPitch, ShotPitch);
 	}
 
+	// The rocket the game itself would fire, so players see it, hear it and can dodge it. Its damage is done by RocketImpact below (the game's
+	// damage comes from the launcher's ability, which a bot's pawn does not run).
+	inline void SpawnRocket(AFortPlayerPawnAthena* Pawn, const FVector& Muzzle, const FVector& Direction, float Speed)
+	{
+		static auto Fn = FindObject<UFunction>(L"/Script/FortniteGame.FortKismetLibrary.SpawnProjectile");
+		static auto Library = FindObject(L"/Script/FortniteGame.Default__FortKismetLibrary");
+		static auto Class = LoadObject<UClass>(L"/Game/Weapons/FORT_RocketLaunchers/Blueprints/B_Prj_Ranged_Rocket_Athena.B_Prj_Ranged_Rocket_Athena_C", nullptr);
+		static const char* Path = "/Script/FortniteGame.FortKismetLibrary.SpawnProjectile";
+		static int ClassAt = FindOffsetStruct(Path, "ProjectileClass", false);
+		static int ByAt = FindOffsetStruct(Path, "RequestedBy", false);
+		static int LocationAt = FindOffsetStruct(Path, "SpawnLocation", false);
+		static int RotationAt = FindOffsetStruct(Path, "SpawnRotation", false);
+		static int DirectionAt = FindOffsetStruct(Path, "SpawnDirection", false);
+		static int SpeedAt = FindOffsetStruct(Path, "InitialSpeed", false);
+		static int GravityAt = FindOffsetStruct(Path, "GravityScale", false);
+
+		if (!Fn || !Library || !Class || ClassAt == -1 || ByAt == -1 || LocationAt == -1 || RotationAt == -1 || DirectionAt == -1 || SpeedAt == -1 || GravityAt == -1)
+		{
+			static bool bSaid = false;
+
+			if (!bSaid)
+			{
+				bSaid = true;
+				LOG_WARN(LogBots, "BotRocket: cannot spawn the rocket (function {} class {}); rockets hit without being seen", Fn != nullptr, Class != nullptr);
+			}
+
+			return;
+		}
+
+		std::vector<uint8_t> Params(Fn->GetPropertiesSize() + 64, 0);
+		*(UClass**)(Params.data() + ClassAt) = Class;
+		*(AActor**)(Params.data() + ByAt) = Pawn;
+		*(FVector*)(Params.data() + LocationAt) = Muzzle;
+		auto Rotation = (FRotator*)(Params.data() + RotationAt);
+		Rotation->Pitch = std::asin((std::max)(-1.0f, (std::min)(1.0f, (float)Direction.Z))) * RadToDeg;
+		Rotation->Yaw = std::atan2(Direction.Y, Direction.X) * RadToDeg;
+		*(FVector*)(Params.data() + DirectionAt) = Direction;
+		*(float*)(Params.data() + SpeedAt) = Speed;
+		*(float*)(Params.data() + GravityAt) = 0.01f;
+		Library->ProcessEvent(Fn, Params.data());
+	}
+
+	inline void LaunchRocket(BotBrainState& Brain, AFortPlayerPawnAthena* Pawn, AFortPlayerStateAthena* PlayerState, AFortInventory* Inventory, const FVector& Aim, int Id)
+	{
+		auto Weapon = Pawn->GetCurrentWeapon();
+
+		if (!Weapon || !Inventory || GetItemInfo((UObject*)Weapon->GetWeaponData()).Kind != EBotItemKind::Launcher)
+			return; // still coming out
+
+		int& Loaded = Weapon->GetAmmoCount();
+
+		if (Loaded > 0)
+			--Loaded;
+		else
+		{
+			// reload from the pack
+			static auto RocketAmmo = Cast<UFortWorldItemDefinition>(FindObject(L"/Game/Athena/Items/Ammo/AmmoDataRockets.AmmoDataRockets"));
+			auto Stack = RocketAmmo ? Inventory->FindItemInstance(RocketAmmo) : nullptr;
+
+			if (!Stack)
+				return;
+
+			Inventory->RemoveItem(Stack->GetItemEntry()->GetItemGuid(), nullptr, 1, true);
+			Inventory->Update();
+		}
+
+		const FVector Pos = Pawn->GetActorLocation();
+		const FVector From{ Pos.X, Pos.Y, Pos.Z + 50.0f };
+		float Dx = Aim.X - From.X, Dy = Aim.Y - From.Y, Dz = Aim.Z - From.Z;
+		const float Length = (std::max)(std::sqrt(Dx * Dx + Dy * Dy + Dz * Dz), 1.0f);
+		// the hand is not perfect: a few degrees of scatter, less for the better
+		const float Skill = Brain.Skill < 0.0f ? 30.0f : Brain.Skill;
+		const float Scatter = Length * (0.01f + 0.00035f * (100.0f - Skill));
+		const FVector End{ Aim.X + RandRange(-Scatter, Scatter), Aim.Y + RandRange(-Scatter, Scatter), Aim.Z + RandRange(-Scatter, Scatter) * 0.6f };
+		Dx = End.X - From.X, Dy = End.Y - From.Y, Dz = End.Z - From.Z;
+		const float Far = (std::max)(std::sqrt(Dx * Dx + Dy * Dy + Dz * Dz), 1.0f);
+		const FVector Direction{ Dx / Far, Dy / Far, Dz / Far };
+
+		SetYaw(Pawn, std::atan2(Direction.Y, Direction.X) * RadToDeg);
+		SetAimPitch(Pawn, std::asin(Direction.Z) * RadToDeg);
+		Pawn->ForceNetUpdate();
+
+		// where it will go off: the first thing on its line
+		UObject* Hit = nullptr;
+		FVector Point{};
+		const FVector Beyond{ From.X + Direction.X * 9000.0f, From.Y + Direction.Y * 9000.0f, From.Z + Direction.Z * 9000.0f };
+		const bool bHit = TraceBlocked(Pawn, Weapon, From, Beyond, nullptr, nullptr, &Hit, &Point);
+
+		constexpr float Speed = 2000.0f;
+		SpawnRocket(Pawn, FVector{ From.X + Direction.X * 120.0f, From.Y + Direction.Y * 120.0f, From.Z + Direction.Z * 120.0f }, Direction, Speed);
+		AddSoundNow(Pos, 6000.0f, Pawn, PlayerState ? (int)PlayerState->GetTeamIndex() : -1);
+
+		if (bHit)
+		{
+			Brain.RocketImpact = Point;
+			Brain.RocketImpactAt = UGameplayStatics::GetTimeSeconds(GetWorld()) + Dist2D(From, Point) / Speed;
+		}
+
+		(void)Id;
+	}
+
+	inline void BreakPiece(ABuildingSMActor* Piece, float Damage, UObject* Controller)
+	{
+		static auto SetHealthFn = FindObject<UFunction>(L"/Script/FortniteGame.BuildingActor.SetHealth");
+		static int NewHealthParam = FindOffsetStruct("/Script/FortniteGame.BuildingActor.SetHealth", "NewHealth", false);
+		static auto DeathFn = FindObject<UFunction>(L"/Script/FortniteGame.BuildingActor.OnDeathServer");
+		static int DDamage = FindOffsetStruct("/Script/FortniteGame.BuildingActor.OnDeathServer", "Damage", false);
+		static int DInstigator = FindOffsetStruct("/Script/FortniteGame.BuildingActor.OnDeathServer", "InstigatedBy", false);
+
+		if (!IsLiveBuilding(Piece) || Piece->IsDestroyed() || !SetHealthFn || NewHealthParam == -1)
+			return;
+
+		const float NewHealth = (std::max)(0.0f, Piece->GetHealth() - Damage);
+		std::vector<uint8_t> Params(SetHealthFn->GetPropertiesSize() + 16, 0);
+		*(float*)(Params.data() + NewHealthParam) = NewHealth;
+		Piece->ProcessEvent(SetHealthFn, Params.data());
+
+		if (NewHealth <= 0.0f && !Piece->IsDestroyed() && DeathFn)
+		{
+			std::vector<uint8_t> Death(DeathFn->GetPropertiesSize() + 64, 0);
+			if (DDamage != -1) *(float*)(Death.data() + DDamage) = Damage;
+			if (DInstigator != -1) *(UObject**)(Death.data() + DInstigator) = Controller;
+			Piece->ProcessEvent(DeathFn, Death.data());
+
+			if (!Piece->IsDestroyed() && !Piece->IsActorBeingDestroyed())
+				Piece->SilentDie();
+		}
+	}
+
+	// The blast: built pieces around it take a wall's worth, people in reach with nothing between take up to 110.
+	inline void RocketImpact(BotBrainState& Brain, AFortPlayerPawnAthena* Pawn, int Id)
+	{
+		const FVector At = Brain.RocketImpact;
+		const FVector Here = Pawn->GetActorLocation();
+		float Dx = Here.X - At.X, Dy = Here.Y - At.Y, Dz = Here.Z - At.Z;
+		const float Back = (std::max)(std::sqrt(Dx * Dx + Dy * Dy + Dz * Dz), 1.0f);
+		// a step back towards the shooter, so the piece that was hit does not count as cover against its own blast
+		const FVector Centre{ At.X + Dx / Back * 40.0f, At.Y + Dy / Back * 40.0f, At.Z + Dz / Back * 40.0f };
+
+		std::vector<ABuildingSMActor*> Pieces;
+
+		for (int i = 0; i < 6; ++i)
+		{
+			FVector End = Centre;
+			const float Sign = (i % 2) ? -320.0f : 320.0f;
+			(i < 2 ? End.X : (i < 4 ? End.Y : End.Z)) += Sign;
+			UObject* Hit = nullptr;
+
+			if (TraceBlocked(Pawn, nullptr, Centre, End, nullptr, nullptr, &Hit) && PlayerBuilt(Hit)
+				&& std::find(Pieces.begin(), Pieces.end(), (ABuildingSMActor*)Hit) == Pieces.end())
+				Pieces.push_back((ABuildingSMActor*)Hit);
+		}
+
+		std::vector<std::pair<AFortPlayerPawnAthena*, float>> Victims;
+
+		for (const auto& Other : gPawns)
+		{
+			if (!Other.Pawn || Other.Pawn == Pawn || !Other.Pawn->IsValidLowLevel() || Other.Pawn->IsActorBeingDestroyed() || Other.Pawn->GetHealth() <= 0.0f)
+				continue;
+
+			const FVector There = Other.Pawn->GetActorLocation();
+			const float Away = std::sqrt((There.X - At.X) * (There.X - At.X) + (There.Y - At.Y) * (There.Y - At.Y) + (There.Z - At.Z) * (There.Z - At.Z));
+
+			if (Away > 400.0f)
+				continue;
+
+			UObject* Hit = nullptr;
+
+			if (!TraceBlocked(Pawn, nullptr, Centre, There, nullptr, nullptr, &Hit) || Hit == (UObject*)Other.Pawn)
+				Victims.push_back({ Other.Pawn, 110.0f * (1.0f - 0.5f * Away / 400.0f) });
+		}
+
+		for (auto Piece : Pieces)
+			BreakPiece(Piece, 320.0f, (UObject*)Brain.Controller);
+
+		for (auto& Victim : Victims)
+		{
+			float Before = 0.0f, After = 0.0f;
+
+			if (DamagePawn(Brain, Pawn, Victim.first, Victim.second, Before, After))
+				SendHitCue(Victim.first, Pawn, Victim.second, false, After <= 0.0f, false);
+		}
+
+		AddSoundNow(At, 5000.0f, Pawn, -1);
+
+		static int Logged = 0;
+
+		if (++Logged <= 25)
+			LOG_INFO(LogBots, "BotRocket #{} went off: {} built pieces and {} people in the blast", Id, (int)Pieces.size(), (int)Victims.size());
+	}
+
 	inline void MeleeHit(BotBrainState& Brain, AFortPlayerPawnAthena* Pawn, AFortPlayerStateAthena* PlayerState, int Id)
 	{
 		const bool bActivated = Attack(Brain, Pawn, PlayerState, false, Id);
@@ -14154,9 +16545,8 @@ namespace BotBrain
 			return;
 		}
 
-		// the swing takes a moment to land and the swinger stands for it, then is slowed a little (the game's own figures).
-		// Stand for the whole montage; the old 0.3 s plant ended before the swing was visible.
-		Brain.PlantUntil = SwingAt + gMeleeSwingTime * 0.8f;
+		// Real players keep strafing/back-pedaling during a pickaxe swing (only slowed by gMeleeSlowMult),
+		// instead of freezing their feet for 0.45s.
 		Brain.MeleeSlowUntil = SwingAt + (std::max)(gMeleeSlowTime, gMeleeSwingTime);
 
 		if (Brain.TargetDist > MeleeRange + 60.0f)
@@ -14312,7 +16702,7 @@ namespace BotBrain
 
 		for (auto& Door : gDoors)
 		{
-			if (std::fabs(Door.Pos.X - Pos.X) > 260.0f || std::fabs(Door.Pos.Y - Pos.Y) > 260.0f || std::fabs(Door.Pos.Z - Pos.Z) > 320.0f)
+			if (std::fabs(Door.Pos.X - Pos.X) > 260.0f || std::fabs(Door.Pos.Y - Pos.Y) > 260.0f || std::fabs(Door.Pos.Z - Pos.Z) > 150.0f)
 				continue;
 
 			if (!IsLiveBuilding(Door.Actor))
@@ -14630,6 +17020,7 @@ namespace BotBrain
 	inline UClass* WallClass();
 	inline UClass* StairClass();
 	inline UClass* FloorClass();
+	inline bool IsPieceKind(UClass* Class, int Kind);
 
 	// ---- where a piece really ends up ----
 	// The bots ask for a piece by where its body should be: the bottom centre of its bounds (a wall: the middle of a tile edge; a ramp, floor or
@@ -14638,6 +17029,28 @@ namespace BotBrain
 	// measured once with the engine's own bounds (and, for a ramp, a ray on its surface) and every later one is placed with that correction.
 	struct PieceFit { bool bKnown = false; float OffX = 0.0f, OffY = 0.0f, OffZ = 0.0f; float YawFix = 0.0f; };
 	inline std::unordered_map<UClass*, PieceFit> gPieceFit;
+	inline const char* gBuildRefusal = "";   // why the last PlaceBuilding said no (for the ramp log)
+
+	// Height of Piece's own surface under (X, Y), or -1e9. Whatever else is in the column is looked through: the direction of every ramp of a session
+	// hangs on this, and a plain ray that hit a tree or a ceiling turned them all wrong (turn fix 0 instead of 90: bots could not walk up their own stairs).
+	inline float PieceSurfaceZ(AActor* Piece, float X, float Y, float From, float To)
+	{
+		for (int Try = 0; Try < 6 && From > To; ++Try)
+		{
+			UObject* Hit = nullptr;
+			FVector Point{};
+
+			if (!TraceBlocked(gNavTracePawn, nullptr, FVector{ X, Y, From }, FVector{ X, Y, To }, nullptr, nullptr, &Hit, &Point))
+				return -1e9f;
+
+			if (Hit == Piece)
+				return Point.Z;
+
+			From = (std::min)(Point.Z, From) - 25.0f;
+		}
+
+		return -1e9f;
+	}
 
 	inline bool ActorBounds(AActor* Actor, FVector& Origin, FVector& Extent)
 	{
@@ -14686,10 +17099,10 @@ namespace BotBrain
 	// Wanted: bottom centre of the piece's body; Yaw: the way a wall faces / a ramp rises. Returns what is in the way (or nullptr).
 	inline UObject* StructureInTheWay(AActor* Self, UClass* PieceClass, const FVector& Wanted, float Yaw)
 	{
-		const bool bWall = PieceClass == WallClass();
+		const bool bWall = IsPieceKind(PieceClass, 0);
 		// half sizes in the piece's own frame (X along the yaw), and its height
 		const float HalfX = bWall ? 12.0f : 256.0f, HalfY = 256.0f;
-		const float Height = PieceClass == FloorClass() ? 20.0f : 384.0f;
+		const float Height = IsPieceKind(PieceClass, 2) ? 20.0f : 384.0f;
 		const float Margin = 50.0f;
 		const float C = std::cos(Yaw * DegToRad), S = std::sin(Yaw * DegToRad);
 
@@ -14819,14 +17232,20 @@ namespace BotBrain
 		Params.WorldLoc = WorldLoc;
 		Grid->ProcessEvent(Fn, &Params);
 
+		bool bBlocked = false;
+
 		for (int i = 0; i < Params.Actors.Num(); ++i)
 		{
 			auto* Actor = Params.Actors.at(i);
 			if (Actor && !Actor->IsActorBeingDestroyed())
-				return true;
+			{
+				bBlocked = true;
+				break;
+			}
 		}
 
-		return false;
+		Params.Actors.Free();
+		return bBlocked;
 	}
 
 	// The game's CantBuild only reports pieces that are in the way; unlike a client RPC it does
@@ -14834,20 +17253,23 @@ namespace BotBrain
 	// the upper layer of a box (or a missed ramp) can be left floating in mid air.
 	inline bool HasBuildSupport(AFortPlayerPawnAthena* Pawn, const FVector& At)
 	{
-		const float Offsets[5][2] = { { 0, 0 }, { 180, 0 }, { -180, 0 }, { 0, 180 }, { 0, -180 } };
+		// +-272 is just inside the neighbouring tile: the only support of the second ramp of a run is the top edge of the first one, and without
+		// these rays it was refused as floating (the most common way a ramp run ended: "refused the pieces after 1 of 2/3/4").
+		const float Offsets[9][2] = { { 0, 0 }, { 180, 0 }, { -180, 0 }, { 0, 180 }, { 0, -180 }, { 272, 0 }, { -272, 0 }, { 0, 272 }, { 0, -272 } };
 
 		for (const auto& O : Offsets)
 		{
 			UObject* Hit = nullptr;
 			FVector Point{};
 			const bool bBlocked = TraceBlocked(Pawn, Pawn->GetCurrentWeapon(),
-				FVector{ At.X + O[0], At.Y + O[1], At.Z + 40.0f },
+				FVector{ At.X + O[0], At.Y + O[1], At.Z + 300.0f },
 				FVector{ At.X + O[0], At.Y + O[1], At.Z - 150.0f },
 				nullptr, nullptr, &Hit, &Point);
 
-			// The support has to be right under the piece: an old trace accepted any terrain hit
-			// up to 424u below (floating) or 90u above (embedded in the ground).
-			if (bBlocked && Hit && Point.Z > At.Z - 150.0f && Point.Z < At.Z + 45.0f)
+			// The support has to be right under the piece or inside its own storey (an old trace accepted any terrain hit up to 424u below: floating).
+			// Ground up to 300 above the base is a slope the piece sits in, as on any hillside: refusing those was the most common reason a bot's
+			// first ramp never went up.
+			if (bBlocked && Hit && Point.Z > At.Z - 150.0f && Point.Z < At.Z + 300.0f)
 			{
 				return true;
 			}
@@ -14892,6 +17314,7 @@ namespace BotBrain
 
 		if (!bRefit && !HasBuildSupport(Pawn, Wanted))
 		{
+			gBuildRefusal = "nothing under it";
 			static int Logged = 0;
 
 			if (++Logged <= 20)
@@ -14904,6 +17327,7 @@ namespace BotBrain
 		{
 			if (auto In = StructureInTheWay(Pawn, PieceClass, Wanted, WantedRotation.Yaw))
 			{
+				gBuildRefusal = "a structure is in the way";
 				static int Logged = 0;
 
 				if (++Logged <= 30)
@@ -14912,6 +17336,8 @@ namespace BotBrain
 				return false;
 			}
 		}
+
+		gBuildRefusal = "";
 
 		// apply what is known about this piece: turn it the right way and move its pivot so the body lands where it was asked for
 		auto& Fit = gPieceFit[PieceClass];
@@ -14937,7 +17363,10 @@ namespace BotBrain
 		if (auto Support = GameState->GetStructuralSupportSystem())
 		{
 			if (!Support->IsWorldLocValid(Location))
+			{
+				gBuildRefusal = "outside the world";
 				return false;
+			}
 		}
 
 		TArray<ABuildingSMActor*> Existing;
@@ -14946,6 +17375,7 @@ namespace BotBrain
 
 		if (CantBuild(GetWorld(), PieceClass, Location, Rotation, false, &Existing, &Unused))
 		{
+			gBuildRefusal = "the game says it cannot be built there";
 			Existing.Free();
 			return false;
 		}
@@ -14981,27 +17411,46 @@ namespace BotBrain
 				const bool bAlongX = std::fabs(std::sin(Rotation.Yaw * DegToRad)) < 0.5f;
 				const float OwnX = bAlongX ? Extent.X : Extent.Y, OwnY = bAlongX ? Extent.Y : Extent.X;
 
-				if (PieceClass == WallClass() && OwnX > OwnY * 2.0f)
+				if (IsPieceKind(PieceClass, 0) && OwnX > OwnY * 2.0f)
 					Fit.YawFix = 90.0f; // the wall stood along the yaw instead of across it
 
 				float Ahead = -1e9f, Behind = -1e9f;
+				bool bUnsure = false;
+				Fit.YawFix = IsPieceKind(PieceClass, 0) && OwnX > OwnY * 2.0f ? 90.0f : 0.0f;
 
-				if (PieceClass == StairClass())
+				if (IsPieceKind(PieceClass, 1))
 				{
 					// which end is up: a ray on the ramp's surface a little in front of and behind its middle, along the yaw
-					Ahead = SurfaceZ(Origin.X + C * 160.0f, Origin.Y + S * 160.0f, Origin.Z + Extent.Z + 50.0f, Origin.Z - Extent.Z - 50.0f);
-					Behind = SurfaceZ(Origin.X - C * 160.0f, Origin.Y - S * 160.0f, Origin.Z + Extent.Z + 50.0f, Origin.Z - Extent.Z - 50.0f);
+					const float Top = Origin.Z + Extent.Z + 50.0f, Bottom = Origin.Z - Extent.Z - 50.0f;
+					Ahead = PieceSurfaceZ(Piece, Origin.X + C * 160.0f, Origin.Y + S * 160.0f, Top, Bottom);
+					Behind = PieceSurfaceZ(Piece, Origin.X - C * 160.0f, Origin.Y - S * 160.0f, Top, Bottom);
+					bool bFound = false;
 
-					if (Ahead > -1e8f && Behind > -1e8f && Behind > Ahead + 60.0f)
-						Fit.YawFix = 180.0f;
-					else if (Ahead > -1e8f && Behind > -1e8f && std::fabs(Ahead - Behind) < 30.0f)
+					if (Ahead > -1e8f && Behind > -1e8f)
 					{
-						// level along the yaw: it rises sideways
-						const float Left = SurfaceZ(Origin.X - S * 160.0f, Origin.Y + C * 160.0f, Origin.Z + Extent.Z + 50.0f, Origin.Z - Extent.Z - 50.0f);
-						const float Right = SurfaceZ(Origin.X + S * 160.0f, Origin.Y - C * 160.0f, Origin.Z + Extent.Z + 50.0f, Origin.Z - Extent.Z - 50.0f);
+						if (std::fabs(Ahead - Behind) > 60.0f)
+						{
+							Fit.YawFix = Behind > Ahead ? 180.0f : 0.0f;
+							bFound = true;
+						}
+						else
+						{
+							// level along the yaw: it rises sideways
+							const float Left = PieceSurfaceZ(Piece, Origin.X - S * 160.0f, Origin.Y + C * 160.0f, Top, Bottom);
+							const float Right = PieceSurfaceZ(Piece, Origin.X + S * 160.0f, Origin.Y - C * 160.0f, Top, Bottom);
 
-						if (Left > -1e8f && Right > -1e8f && std::fabs(Left - Right) > 60.0f)
-							Fit.YawFix = Left > Right ? -90.0f : 90.0f; // rising towards its own +Y: turn it back a quarter so that side faces the yaw
+							if (Left > -1e8f && Right > -1e8f && std::fabs(Left - Right) > 60.0f)
+							{
+								Fit.YawFix = Left > Right ? -90.0f : 90.0f; // rising towards its own +Y: turn it back a quarter so that side faces the yaw
+								bFound = true;
+							}
+						}
+					}
+
+					if (!bFound)
+					{
+						Fit.YawFix = 90.0f; // what every clean measurement on 7.30 gave; this ramp is placed with it and the next one measures again
+						bUnsure = true;
 					}
 				}
 
@@ -15012,8 +17461,16 @@ namespace BotBrain
 				{
 					Existing.Free();
 					Piece->SilentDie();
-					return PlaceBuilding(Brain, Pawn, PlayerState, PieceClass, Wanted, WantedRotation, Id, true);
+					const bool bPlaced = PlaceBuilding(Brain, Pawn, PlayerState, PieceClass, Wanted, WantedRotation, Id, true);
+
+					if (bUnsure)
+						gPieceFit[PieceClass].bKnown = false;
+
+					return bPlaced;
 				}
+
+				if (bUnsure)
+					Fit.bKnown = false;
 			}
 			else
 			{
@@ -15021,24 +17478,8 @@ namespace BotBrain
 			}
 		}
 
-		auto Material = UFortKismetLibrary::K2_GetResourceItemDefinition(Piece->GetResourceType());
-		UFortItem* Instance = Material ? Inventory->FindItemInstance(Material) : nullptr;
-
-		if (!Instance || Instance->GetItemEntry()->GetCount() < 10)
-		{
-			Existing.Free();
-			Piece->SilentDie();
-			return false;
-		}
-
-		bool bShouldUpdate = false;
-		Inventory->RemoveItem(Instance->GetItemEntry()->GetItemGuid(), &bShouldUpdate, 10);
-
-		if (bShouldUpdate)
-			Inventory->Update();
-
-		// A player's piece or an unopened container is never collateral damage: Syndicate
-		// refuses the whole build rather than destroying somebody else's work.
+		// A player's piece or an unopened container is never collateral damage: check BEFORE
+		// deducting materials so refused builds do not permanently leak 10 mats.
 		bool bProtected = false;
 
 		for (int i = 0; i < Existing.Num() && !bProtected; ++i)
@@ -15061,6 +17502,7 @@ namespace BotBrain
 
 		if (bProtected)
 		{
+			gBuildRefusal = "a player piece or container is in the way";
 			static int Logged = 0;
 
 			if (++Logged <= 20)
@@ -15070,6 +17512,23 @@ namespace BotBrain
 			Existing.Free();
 			return false;
 		}
+
+		auto Material = UFortKismetLibrary::K2_GetResourceItemDefinition(Piece->GetResourceType());
+		UFortItem* Instance = Material ? Inventory->FindItemInstance(Material) : nullptr;
+
+		if (!Instance || Instance->GetItemEntry()->GetCount() < 10)
+		{
+			gBuildRefusal = "not enough material";
+			Existing.Free();
+			Piece->SilentDie();
+			return false;
+		}
+
+		bool bShouldUpdate = false;
+		Inventory->RemoveItem(Instance->GetItemEntry()->GetItemGuid(), &bShouldUpdate, 10);
+
+		if (bShouldUpdate)
+			Inventory->Update();
 
 		for (int i = 0; i < Existing.Num(); ++i)
 			Existing.At(i)->K2_DestroyActor();
@@ -15130,6 +17589,98 @@ namespace BotBrain
 		}
 	}
 
+	// ---- building materials ----
+	// The bots used to build with wood only, and with no wood left they stopped building although they carried stone and metal (players in 2018 farmed
+	// and built all three: wood first, brick and metal when the wood ran out). Shapes: 0 wall, 1 ramp, 2 floor, 3 cone roof, 4 door, 5 window (the
+	// door and window are edits of a wall). Materials: 0 wood, 1 stone, 2 metal. A piece costs 10 of the material it is made of (PlaceBuilding).
+	enum EBotMaterial { MatWood = 0, MatStone = 1, MatMetal = 2 };
+
+	// Only classes already in memory: never a load from disk here. A StaticLoadObject from the bot tick (iter32a, the first version of this) let the engine
+	// stream a level in mid-tick, and a lobby actor's BeginPlay in it crashed the server (AFortTeamMemberPedestal, via AddToWorld -> BeginPlay). A class
+	// not loaded yet is looked for again at most every 10 s; until then that material is not used (the piece is made of wood).
+	inline UClass* MaterialPieceClass(int Shape, int Mat)
+	{
+		static UClass* Cache[6][3] = {};
+		static float NextLook[6][3] = {};
+
+		if (Shape < 0 || Shape > 5 || Mat < 0 || Mat > 2)
+			return nullptr;
+
+		if (!Cache[Shape][Mat])
+		{
+			const float Now = (float)GetTickCount64() / 1000.0f;
+
+			if (Now < NextLook[Shape][Mat])
+				return nullptr;
+
+			NextLook[Shape][Mat] = Now + 10.0f;
+			static const wchar_t* Folders[3] = { L"Wood", L"Stone", L"Metal" };
+			static const wchar_t* Prefixes[3] = { L"PBWA_W1_", L"PBWA_S1_", L"PBWA_M1_" };
+			static const wchar_t* Names[6] = { L"Solid", L"StairW", L"Floor", L"RoofC", L"DoorC", L"WindowC" };
+			const std::wstring Base = std::wstring(Prefixes[Mat]) + Names[Shape];
+			const std::wstring Path = std::wstring(L"/Game/Building/ActorBlueprints/Player/") + Folders[Mat] + L"/L1/" + Base + L"." + Base + L"_C";
+			Cache[Shape][Mat] = FindObject<UClass>(Path.c_str()); // (no stone window exists in this build: the window play skips stone walls)
+
+			if (Cache[Shape][Mat])
+				LOG_INFO(LogBots, "BotBuild: piece class {} found", std::string(Base.begin(), Base.end()));
+		}
+
+		return Cache[Shape][Mat];
+	}
+
+	// which shape a class is, whatever it is made of (-1: not one of ours)
+	inline int ShapeOfClass(UClass* Class, int* OutMat = nullptr)
+	{
+		if (!Class)
+			return -1;
+
+		for (int Shape = 0; Shape < 6; ++Shape)
+			for (int Mat = 0; Mat < 3; ++Mat)
+				if (MaterialPieceClass(Shape, Mat) == Class)
+				{
+					if (OutMat)
+						*OutMat = Mat;
+
+					return Shape;
+				}
+
+		return -1;
+	}
+
+	inline bool IsPieceKind(UClass* Class, int Kind) { return Class && ShapeOfClass(Class) == Kind; }
+
+	// the same piece in another shape (an edit keeps the material): a wall into a door, a window back into a wall
+	inline UClass* EditShapeOf(AActor* Piece, int Shape)
+	{
+		int Mat = MatWood;
+
+		if (!Piece || ShapeOfClass(Piece->ClassPrivate, &Mat) < 0)
+			return nullptr;
+
+		return MaterialPieceClass(Shape, Mat);
+	}
+
+	// What the next piece is made of: wood while there are 10 of it, then stone, then metal (as a player switches material when one runs out).
+	inline int ResourceCount(AFortInventory* Inventory, EFortResourceType Type)
+	{
+		if (!Inventory)
+			return 0;
+
+		auto Def = UFortKismetLibrary::K2_GetResourceItemDefinition(Type);
+		auto Instance = Def ? Inventory->FindItemInstance(Def) : nullptr;
+		return Instance ? Instance->GetItemEntry()->GetCount() : 0;
+	}
+
+	inline UClass* PieceClassFor(int Kind, AFortInventory* Inventory)
+	{
+		if (ResourceCount(Inventory, EFortResourceType::Wood) >= 10)
+			return PieceClassOf(Kind);
+
+		const int Mat = ResourceCount(Inventory, EFortResourceType::Stone) >= 10 ? MatStone : (ResourceCount(Inventory, EFortResourceType::Metal) >= 10 ? MatMetal : MatWood);
+		UClass* Class = MaterialPieceClass(Kind, Mat);
+		return Class ? Class : PieceClassOf(Kind);
+	}
+
 	inline UClass* WindowWallClass()
 	{
 		static UClass* Class = FindObject<UClass>(L"/Game/Building/ActorBlueprints/Player/Wood/L1/PBWA_W1_WindowC.PBWA_W1_WindowC_C");
@@ -15165,6 +17716,7 @@ namespace BotBrain
 		Order.bHide = true;
 		Order.HidePos = FVector{ CentreX + (bAlongX ? SignX * 175.0f : 0.0f), CentreY + (bAlongX ? 0.0f : SignY * 175.0f), Pos.Z };
 		Order.Toward = Toward;
+		Order.QueuedAt = Now; // set before copying LowerLayers so grounding walls do not expire immediately
 		// Is the wall grounded? The grid level is the bot's own level, and on a slope the ground where the wall stands (the enemy's side, usually lower)
 		// can be well under it. Then the bottom of the wall is open and the legs are shot under it, so the wall is built down to the ground, one
 		// layer at a time, the way a player stacks a second wall down the hill. Queued first, so they go up from the bottom.
@@ -15192,7 +17744,6 @@ namespace BotBrain
 			}
 		}
 
-		Order.QueuedAt = Now;
 		Brain.BuildQueue.push_back(Order);
 
 		// the grid level is well below the feet here, so that wall only comes up to the waist: the one above it as well, as a player would
@@ -15216,6 +17767,9 @@ namespace BotBrain
 		const int Layers = Base + TileRise - Feet < 230.0f ? 2 : 1;
 
 		Brain.BoxPlaced = 0;
+		Brain.BoxCentre = FVector{ CentreX, CentreY, Base };
+		Brain.bBoxHasRoof = bRoof;
+		Brain.BoxRepairs = 0;
 
 		for (int Layer = 0; Layer < Layers; ++Layer)
 		{
@@ -15378,6 +17932,7 @@ namespace BotBrain
 			{
 				++Brain.RampFails;
 				Brain.RampNextPiece = Now + 0.4f;
+				Brain.RampRefusal = "it never turned to place it";
 			}
 
 			Brain.BuildQueue.erase(Brain.BuildQueue.begin()); // too late to matter
@@ -15427,10 +17982,12 @@ namespace BotBrain
 		// Match that cadence instead of the old 0.20-0.30 s guessed beat.
 		Brain.NextPieceAt = Now + RebootConfig::Get().Bots.PieceGap - 0.001f * Skill;
 
-		const bool bPlaced = PlaceBuilding(Brain, Pawn, PlayerState, PieceClassOf(Order.Kind), Order.Location, FRotator{ 0.0f, Order.Yaw, 0.0f }, Id);
+		const bool bPlaced = PlaceBuilding(Brain, Pawn, PlayerState, PieceClassFor(Order.Kind, Inventory), Order.Location, FRotator{ 0.0f, Order.Yaw, 0.0f }, Id);
 
 		if (bPlaced)
+		{
 			Brain.BuiltSince += 1.0f;
+		}
 
 		if (Order.bPlanRamp && Brain.bRampPlan)
 		{
@@ -15443,6 +18000,7 @@ namespace BotBrain
 			{
 				++Brain.RampFails;
 				Brain.RampNextPiece = Now + 0.4f;
+				Brain.RampRefusal = gBuildRefusal;
 			}
 		}
 
@@ -15486,7 +18044,7 @@ namespace BotBrain
 		{
 			Brain.WindowAt = 0.0f;
 
-			if (auto Window = EditPiece(Brain, Brain.HideWall, WindowWallClass(), Id))
+			if (auto Window = EditPiece(Brain, Brain.HideWall, EditShapeOf(Brain.HideWall, 5), Id))
 			{
 				Brain.HideWall = Window;
 				Brain.bWindowOpen = true;
@@ -15512,7 +18070,7 @@ namespace BotBrain
 		{
 			Brain.bWindowOpen = false;
 
-			if (auto Wall = EditPiece(Brain, Brain.HideWall, WallClass(), Id))
+			if (auto Wall = EditPiece(Brain, Brain.HideWall, EditShapeOf(Brain.HideWall, 0), Id))
 			{
 				Brain.HideWall = Wall;
 				Brain.HideUntil = Now + RandRange(0.3f, 0.8f); // instant re-cover, ready for the next peek
@@ -15670,6 +18228,117 @@ namespace BotBrain
 		Velocity.Y += Ey;
 		Acceleration.X = Error > 1.0f ? Ex / Dt : 0.0f;
 		Acceleration.Y = Error > 1.0f ? Ey / Dt : 0.0f;
+	}
+
+	// Puts a trap down. A player's trap tool (FortDecoTool.ServerSpawnDeco) cannot be used: its server code starts from the tool owner's player controller
+	// (AFortDecoTool::GetPlayerController, Xbox 7.30 symbols) and a bot's pawn has no controller attached, so every call was refused (iter40: "could NOT
+	// place", nothing in the game log). So it is spawned the way the bots' building pieces are (PlaceBuilding): the trap's own actor class from its item
+	// (GetBlueprintClass; the damage trap's item is a "context" one with a sub-item per surface), snapped to the piece it goes on, the bot's team, the
+	// trap's item data and the piece it hangs on set on it, and one item used up.
+	inline UObject* TrapSubItem(UObject* Def, uint8_t Attach)
+	{
+		const char* Names[2] = { "FloorTrap", "WallTrap" };
+		const int Offset = Def->GetOffset(Names[Attach == 1 ? 1 : 0], false);
+		UObject* Sub = Offset != -1 ? Def->Get<UObject*>(Offset) : nullptr;
+		return Sub ? Sub : Def;
+	}
+
+	inline void PlaceTrap(BotBrainState& Brain, AFortPlayerPawnAthena* Pawn, AFortPlayerStateAthena* PlayerState, AFortInventory* Inventory, const BotAction& Action, int Id)
+	{
+		static auto GetBlueprintClassFn = FindObject<UFunction>(L"/Script/FortniteGame.FortDecoItemDefinition.GetBlueprintClass");
+		auto Piece = (ABuildingSMActor*)Action.TrapOn;
+
+		if (!GetBlueprintClassFn || !Action.TrapDef || !Inventory || !PlayerState || !IsLiveBuilding((AActor*)Piece))
+			return;
+
+		auto Item = Inventory->FindItemInstance(Action.TrapGuid);
+
+		if (!Item || !Item->GetItemEntry() || Item->GetItemEntry()->GetCount() <= 0)
+			return;
+
+		UObject* Data = TrapSubItem(Action.TrapDef, Action.TrapAttach);
+		struct { UClass* ReturnValue; } ClassParams{};
+		Data->ProcessEvent(GetBlueprintClassFn, &ClassParams);
+		UClass* TrapClass = ClassParams.ReturnValue;
+
+		if (!TrapClass && Data != Action.TrapDef)
+		{
+			Action.TrapDef->ProcessEvent(GetBlueprintClassFn, &ClassParams);
+			TrapClass = ClassParams.ReturnValue;
+		}
+
+		static int Logged = 0;
+
+		if (!TrapClass)
+		{
+			if (++Logged <= 40)
+				LOG_INFO(LogBots, "BotTrap #{}: no actor class for {} ({})", Id, Data->GetName(), Action.TrapDef->GetName());
+			return;
+		}
+
+		// look at the spot (what a spectator sees the bot do)
+		{
+			const FVector Eye = Pawn->GetActorLocation();
+			const float Dx = Action.TrapAt.X - Eye.X, Dy = Action.TrapAt.Y - Eye.Y, Dz = Action.TrapAt.Z - (Eye.Z + 60.0f);
+			SetYaw(Pawn, std::atan2(Dy, Dx) * RadToDeg);
+			SetAimPitch(Pawn, std::atan2(Dz, (std::max)(std::sqrt(Dx * Dx + Dy * Dy), 1.0f)) * RadToDeg);
+		}
+
+		// snapped to the piece: a built piece's pivot is on the grid (a wall trap fills the wall, a floor trap the tile); a map floor is one big mesh, so
+		// there the spot the trace found. A wall trap faces the side the bot is on.
+		const bool bBuilt = Piece->GetName().rfind("PBWA_", 0) == 0;
+		FVector Location = bBuilt ? Piece->GetActorLocation() : Action.TrapAt;
+		FRotator Rotation{};
+		Rotation.Yaw = bBuilt ? Piece->GetActorRotation().Yaw : Action.TrapYaw;
+
+		if (Action.TrapAttach == 1)
+		{
+			const FVector BotAt = Pawn->GetActorLocation();
+			const float Fx = std::cos(Rotation.Yaw * DegToRad), Fy = std::sin(Rotation.Yaw * DegToRad);
+
+			if ((BotAt.X - Location.X) * Fx + (BotAt.Y - Location.Y) * Fy < 0.0f)
+				Rotation.Yaw += 180.0f;
+		}
+
+		FTransform Transform{};
+		Transform.Translation = Location;
+		Transform.Rotation = Rotation.Quaternion();
+		Transform.Scale3D = { 1, 1, 1 };
+
+		auto Trap = GetWorld()->SpawnActor<ABuildingSMActor>(TrapClass, Transform);
+
+		if (!Trap)
+		{
+			if (++Logged <= 40)
+				LOG_INFO(LogBots, "BotTrap #{}: {} would not spawn", Id, TrapClass->GetName());
+			return;
+		}
+
+		static int TrapDataOffset = Trap->GetOffset("TrapData", false);
+		static int AttachedToOffset = Trap->GetOffset("AttachedTo", false);
+
+		if (TrapDataOffset != -1)
+			Trap->Get<UObject*>(TrapDataOffset) = Data;
+
+		if (AttachedToOffset != -1)
+			Trap->Get<UObject*>(AttachedToOffset) = Piece;
+
+		Trap->SetPlayerPlaced(true);
+		Trap->InitializeBuildingActor(Brain.Controller, Trap, true);
+		Trap->SetTeam(PlayerState->GetTeamIndex());
+		CallSafe(Trap, FindObject<UFunction>(L"/Script/Engine.Actor.ForceNetUpdate"));
+
+		bool bShouldUpdate = false;
+
+		if (Inventory->RemoveItem(Action.TrapGuid, &bShouldUpdate, 1, false) && bShouldUpdate)
+			Inventory->Update();
+
+		++Brain.TrapsPlaced;
+		++gTrapsPlaced;
+
+		if (++Logged <= 40)
+			LOG_INFO(LogBots, "BotTrap #{} placed {} ({}) at ({:.0f}, {:.0f}, {:.0f}) on {} (TrapData@{} AttachedTo@{})", Id, Trap->GetName(), Data->GetName(), Location.X, Location.Y, Location.Z,
+				Piece->GetName(), TrapDataOffset, AttachedToOffset);
 	}
 
 	inline void Apply(BotBrainState& Brain, AFortPlayerPawnAthena* Pawn, AFortPlayerStateAthena* PlayerState, AFortInventory* Inventory, UObject* Movement, const BotAction& Action, float Now, int Id)
@@ -15941,6 +18610,10 @@ namespace BotBrain
 		float DesiredYaw = Brain.FaceYaw;
 		float DesiredPitch = Brain.AimPitch;
 
+		// a glance towards a shot or a bang it just heard (outside fights; the body turn eases into it like any other)
+		if (!bCombat && Now < Brain.AttnUntil)
+			DesiredYaw = Brain.AttnYaw;
+
 		// ReturnFireWhileMoving sets bAttackRanged before the retreat/cover code turns the bot to
 		// its escape heading. Whatever we are shooting at wins the view, otherwise the gun visibly
 		// points at the escape route while the bullet is aimed at the enemy behind us.
@@ -15954,7 +18627,7 @@ namespace BotBrain
 			Brain.AimTargetTime = Now;
 		}
 
-		if (bCombat && AimPawn && Now - Brain.AimTargetTime < 0.6f && AimPawn->IsValidLowLevel() && !AimPawn->IsActorBeingDestroyed())
+		if (bCombat && AimPawn && Now - Brain.AimTargetTime < 0.6f && AimPawn->IsValidLowLevel() && !AimPawn->IsActorBeingDestroyed() && AimPawn->GetHealth() > 0.0f)
 		{
 			// AimTargetTime is refreshed by each decision that sees the target; once those stop, so does what it knows about it
 			if (Now - Brain.AimTargetTime < 0.25f)
@@ -16006,7 +18679,29 @@ namespace BotBrain
 			}
 		}
 
-		const bool bPeeking = bCombat && Now < Brain.PeekUntil;
+		// Enqueue any newly requested build orders before updating aim and stepping StepBuildQueue so
+		// building starts on the same tick and does not fight normal AimYaw/AimPitch slewing.
+		if (Action.bBuildWall)
+			QueueWallToward(Brain, Pawn, Action.BuildToward, Now);
+
+		if (Action.bBoxUp)
+			QueueBox(Brain, Pawn, Now, Action.bBoxRoof);
+
+		for (auto& Piece : Action.Pieces)
+		{
+			BotBrainState::BuildOrder Order;
+			Order.Kind = Piece.Kind;
+			Order.Location = Piece.Location;
+			Order.Yaw = Piece.Yaw;
+			Order.FaceYaw = Piece.Yaw; // ramps and their walls go up ahead, the way the run goes
+			Order.FacePitch = PitchToBuild(FVector{ Pawn->GetActorLocation().X, Pawn->GetActorLocation().Y, Pawn->GetActorLocation().Z + 40.0f },
+				FVector{ Piece.Location.X, Piece.Location.Y, Piece.Location.Z + 40.0f });
+			Order.bPlanRamp = Piece.bPlanRamp;
+			Order.QueuedAt = Now;
+			Brain.BuildQueue.push_back(Order);
+		}
+
+		const bool bPeeking = bCombat && Now < Brain.PeekUntil && !Action.bAttackRanged;
 
 		if (bPeeking)
 		{
@@ -16014,43 +18709,70 @@ namespace BotBrain
 			DesiredPitch = 0.0f;
 		}
 
-		if (!Brain.bHaveAim || !bCombat)
+		// While pieces are queued, StepBuildQueue owns AimYaw/AimPitch; skipping normal aim updates
+		// prevents the non-combat AimPitch hard-reset deadlock (steep roofs) and combat aim tug-of-war.
+		if (Brain.BuildQueue.empty())
 		{
-			// Walking about: the body turns to the heading at a human rate instead of snapping to it. (It used to glance sideways now and then as well, which
-			// turned the whole body away from the way it was moving: from the side that looks like being pulled backwards.)
-			if (!bCombat && Brain.bHaveAim && bOnGround)
+			if (!Brain.bHaveAim || !bCombat)
 			{
-				Brain.LookOffset = 0.0f;
-				const float Dt = (std::min)(Now - Brain.AimLastTime, 0.1f);
-				const float Step = gBodyTurnDeg * Dt;
-				Brain.AimYaw = NormalizeAngle(Brain.AimYaw + (std::max)(-Step, (std::min)(Step, NormalizeAngle(DesiredYaw - Brain.AimYaw))));
+				// Walking about: the body turns to the heading at a human rate instead of snapping to it. (It used to glance sideways now and then as well, which
+				// turned the whole body away from the way it was moving: from the side that looks like being pulled backwards.)
+				// The turn eases in and out (SmoothTurn) instead of a flat 600 deg/s that started and stopped dead; in the air too (it used to snap there,
+				// and bots hop about four times a minute). A 90-degree turn now takes about 0.4 s, an about-turn about 0.7 s.
+				if (!bCombat && Brain.bHaveAim)
+				{
+					Brain.LookOffset = 0.0f;
+					const float Dt = (std::min)(Now - Brain.AimLastTime, 0.1f);
+
+					if (BotOff(1))
+					{
+						const float Step = gBodyTurnDeg * Dt;
+						Brain.AimYaw = bOnGround ? NormalizeAngle(Brain.AimYaw + (std::max)(-Step, (std::min)(Step, NormalizeAngle(DesiredYaw - Brain.AimYaw)))) : DesiredYaw;
+					}
+					else
+					{
+						Brain.AimYaw = SmoothTurn(Brain.AimYaw, Brain.FaceYawVel, DesiredYaw, 0.16f, 380.0f, Dt);
+					}
+				}
+				else
+				{
+					Brain.AimYaw = DesiredYaw;
+					Brain.FaceYawVel = 0.0f;
+				}
+
+				Brain.AimPitch = DesiredPitch;
+				Brain.bHaveAim = Brain.bHaveFaceYaw;
 			}
 			else
 			{
-				Brain.AimYaw = DesiredYaw;
-			}
+				const float Dt = (std::min)(Now - Brain.AimLastTime, 0.1f);
+				const float Skill = Brain.Skill < 0.0f ? 30.0f : Brain.Skill;
+				// the slow, skill-bound turn is the gun coming round onto a target; a bot with nothing in its sights (running away, running to cover)
+				// still turns its body, but real C1 replays rarely exceed ~355 deg/s, so cap it instead of snapping at 600
+				const bool bAimingAtSomeone = !bPeeking && Brain.AimTarget && Now - Brain.AimTargetTime < 0.6f;
+				// in danger the gun swings and settles on the target about 80% faster
+				const float DangerTurn = bAimingAtSomeone && InDanger(Brain, Now) ? 1.8f : 1.0f;
+				// a glance (third party, or a look around in a lull) turns at the hand's own speed and eases, like the aim does: at the body-turn rate it snapped there and back
+				// (iter20: turn rate p90 138 -> 196 deg/s, p99 484 -> 546, against 110 / 330 for the players in the replays)
+				const float Step = (bAimingAtSomeone ? TurnRate(Skill) * DangerTurn : (bPeeking ? TurnRate(Skill) * 1.3f : gBodyTurnDeg)) * Dt;
+				const float Ease = (bAimingAtSomeone || bPeeking) ? 1.0f - std::exp(-AimSettleRate(Skill) * (bPeeking ? 1.0f : DangerTurn) * Dt) : 1.0f;   // share of the remaining gap closed this tick
+				const float YawGap = NormalizeAngle(DesiredYaw - Brain.AimYaw);
+				const float PitchGap = DesiredPitch - Brain.AimPitch;
 
-			Brain.AimPitch = DesiredPitch;
-			Brain.bHaveAim = Brain.bHaveFaceYaw;
-		}
-		else
-		{
-			const float Dt = (std::min)(Now - Brain.AimLastTime, 0.1f);
-			const float Skill = Brain.Skill < 0.0f ? 30.0f : Brain.Skill;
-			// the slow, skill-bound turn is the gun coming round onto a target; a bot with nothing in its sights (running away, running to cover)
-			// still turns its body, but real C1 replays rarely exceed ~355 deg/s, so cap it instead of snapping at 600
-			const bool bAimingAtSomeone = !bPeeking && Brain.AimTarget && Now - Brain.AimTargetTime < 0.6f;
-			// in danger the gun swings and settles on the target about 80% faster
-			const float DangerTurn = bAimingAtSomeone && InDanger(Brain, Now) ? 1.8f : 1.0f;
-			// a glance (third party, or a look around in a lull) turns at the hand's own speed and eases, like the aim does: at the body-turn rate it snapped there and back
-			// (iter20: turn rate p90 138 -> 196 deg/s, p99 484 -> 546, against 110 / 330 for the players in the replays)
-			const float Step = (bAimingAtSomeone ? TurnRate(Skill) * DangerTurn : (bPeeking ? TurnRate(Skill) * 1.3f : gBodyTurnDeg)) * Dt;
-			const float Ease = (bAimingAtSomeone || bPeeking) ? 1.0f - std::exp(-AimSettleRate(Skill) * (bPeeking ? 1.0f : DangerTurn) * Dt) : 1.0f;   // share of the remaining gap closed this tick
-			const float YawGap = NormalizeAngle(DesiredYaw - Brain.AimYaw);
-			const float PitchGap = DesiredPitch - Brain.AimPitch;
-			Brain.AimYaw += (std::max)(-Step, (std::min)(Step, YawGap * Ease));
-			Brain.AimYaw = NormalizeAngle(Brain.AimYaw);
-			Brain.AimPitch += (std::max)(-Step, (std::min)(Step, PitchGap * Ease));
+				if (!bAimingAtSomeone && !bPeeking && !BotOff(1))
+				{
+					// nothing in the sights (running to cover, turning to a sound): the body turn eases like a walking one, a little quicker
+					Brain.AimYaw = SmoothTurn(Brain.AimYaw, Brain.FaceYawVel, DesiredYaw, 0.11f, 480.0f, Dt);
+				}
+				else
+				{
+					Brain.AimYaw += (std::max)(-Step, (std::min)(Step, YawGap * Ease));
+					Brain.AimYaw = NormalizeAngle(Brain.AimYaw);
+					Brain.FaceYawVel = 0.0f;
+				}
+
+				Brain.AimPitch += (std::max)(-Step, (std::min)(Step, PitchGap * Ease));
+			}
 		}
 
 		Brain.AimLastTime = Now;
@@ -16110,6 +18832,44 @@ namespace BotBrain
 		{
 			float Dx = Action.DirX, Dy = Action.DirY;
 
+			// A walking player swings the run direction round over a fraction of a second; the decisions (six a second) set it outright, so every small correction
+			// (avoidance, a path corner, a new goal) showed as a twitch. Outside a fight, and not while getting unstuck, the applied direction turns at most 360
+			// degrees a second towards the one asked for; an about-turn (150+ degrees, a player pressing S) still happens at once.
+			if (!BotOff(1) && !bCombat && bOnGround && Brain.BlockedAccum < 0.2f && Now >= Brain.EscapeUntil && Now >= Brain.SidestepUntil)
+			{
+				const float Want = std::atan2(Dy, Dx) * RadToDeg;
+
+				if (Now - Brain.MoveYawTime > 0.5f)
+				{
+					Brain.MoveYaw = Want;
+					Brain.MoveYawVel = 0.0f;
+				}
+				else
+				{
+					// eased like the body turn (a touch quicker, so the body follows the path rather than leading it); an about-turn still happens
+					// at once: the velocity ramp turns that into a stop and a run back, the way a player pressing S moves
+					const float Gap = NormalizeAngle(Want - Brain.MoveYaw);
+
+					if (std::fabs(Gap) > 150.0f)
+					{
+						Brain.MoveYaw = Want;
+						Brain.MoveYawVel = 0.0f;
+					}
+					else
+					{
+						Brain.MoveYaw = SmoothTurn(Brain.MoveYaw, Brain.MoveYawVel, Want, 0.13f, 420.0f, MoveDt);
+					}
+				}
+
+				Brain.MoveYawTime = Now;
+				Dx = std::cos(Brain.MoveYaw * DegToRad);
+				Dy = std::sin(Brain.MoveYaw * DegToRad);
+			}
+			else
+			{
+				Brain.MoveYawTime = -100.0f;
+			}
+
 			// nobody walks a ruler-straight line: a gentle drift to either side, a few degrees at a time
 			if (!bCombat && bOnGround && MoveSpeed > 250.0f && Brain.BlockedAccum < 0.2f)
 			{
@@ -16146,11 +18906,11 @@ namespace BotBrain
 			// (OnRep_AccelerationPack -> UpdateProxyAcceleration), so it has to be the size a real player's is: someone holding a key down sends the
 			// full 1000. At the old 15% the bots looked like players barely touching the stick while moving at a full run, which is the sliding.
 			// The input cannot speed the bot up: the game's max speed reads 0 for a bot, so the movement update only ever keeps the size of the velocity.
-			if (gMoveAssist && bOnGround && MoveSpeed > 50.0f)
+			if (gMoveAssist && bOnGround && !Brain.bVehicleDriving && MoveSpeed > 50.0f)
 				AddMoveInput(Pawn, Dx, Dy, MoveSpeed >= WalkSpeed * 0.8f ? 1.0f : (std::max)(gMoveAssistScale, MoveSpeed / (std::max)(WalkSpeed, 1.0f)));
 
 			// players hop about while they run (about four times a minute here), more in a fight
-			if (bOnGround && MoveSpeed > 350.0f && Now >= Brain.NextHop)
+			if (bOnGround && !Brain.bVehicleDriving && MoveSpeed > 350.0f && Now >= Brain.NextHop)
 			{
 				Brain.NextHop = Now + (bCombat ? RandRange(3.0f, 9.0f) : RandRange(4.0f, 14.0f));
 
@@ -16256,26 +19016,6 @@ namespace BotBrain
 		if (Action.bHarvest)
 			HarvestHit(Brain, Pawn, PlayerState, Id);
 
-		if (Action.bBuildWall)
-			QueueWallToward(Brain, Pawn, Action.BuildToward, Now);
-
-		if (Action.bBoxUp)
-			QueueBox(Brain, Pawn, Now, Action.bBoxRoof);
-
-		for (auto& Piece : Action.Pieces)
-		{
-			BotBrainState::BuildOrder Order;
-			Order.Kind = Piece.Kind;
-			Order.Location = Piece.Location;
-			Order.Yaw = Piece.Yaw;
-			Order.FaceYaw = Piece.Yaw; // ramps and their walls go up ahead, the way the run goes
-			Order.FacePitch = PitchToBuild(FVector{ Pawn->GetActorLocation().X, Pawn->GetActorLocation().Y, Pawn->GetActorLocation().Z + 40.0f },
-				FVector{ Piece.Location.X, Piece.Location.Y, Piece.Location.Z + 40.0f });
-			Order.bPlanRamp = Piece.bPlanRamp;
-			Order.QueuedAt = Now;
-			Brain.BuildQueue.push_back(Order);
-		}
-
 		StepWindow(Brain, Now, Id);
 
 		// Crouch only when the posture is allowed (on foot, not shot at, not building or flying) and
@@ -16308,11 +19048,24 @@ namespace BotBrain
 		if (Action.bPickup)
 			PickUp(Brain, Pawn, Now, Id);
 
+		if (Action.bPlaceTrap)
+			PlaceTrap(Brain, Pawn, PlayerState, Inventory, Action, Id);
+
 		if (Action.bEquip && Action.EquipDef)
 		{
-			Pawn->EquipWeaponDefinition((UFortWeaponItemDefinition*)Action.EquipDef, Action.EquipGuid);
-			Brain.NextWeaponShowCheck = 0.0f; // make sure the new weapon is shown on the very next tick
-			LOG_INFO(LogBots, "BotLoot #{} equipped {}", Id, Action.EquipDef->GetPathName());
+			if (Brain.bBuildToolEquipped && !Brain.BuildQueue.empty())
+			{
+				// Mid-build: record the requested weapon/heal so RestoreAfterBuild switches to it
+				// cleanly once the build queue finishes instead of clobbering the blueprint now.
+				Brain.PreBuildWeaponDef = Action.EquipDef;
+				Brain.PreBuildWeaponGuid = Action.EquipGuid;
+			}
+			else
+			{
+				Pawn->EquipWeaponDefinition((UFortWeaponItemDefinition*)Action.EquipDef, Action.EquipGuid);
+				Brain.NextWeaponShowCheck = 0.0f; // make sure the new weapon is shown on the very next tick
+				LOG_INFO(LogBots, "BotLoot #{} equipped {}", Id, Action.EquipDef->GetPathName());
+			}
 		}
 
 		// using a healing item the way a player does: once it is in hand, start its own use ability (animation, healing and spending the item come with it)
@@ -16366,10 +19119,19 @@ namespace BotBrain
 			}
 		}
 
+		if (Action.bFireRocket)
+			LaunchRocket(Brain, Pawn, PlayerState, Inventory, Action.RocketAim, Id);
+
+		if (Brain.RocketImpactAt > 0.0f && Now >= Brain.RocketImpactAt)
+		{
+			Brain.RocketImpactAt = 0.0f;
+			RocketImpact(Brain, Pawn, Id);
+		}
+
 		if (Action.bAttackMelee)
 			MeleeHit(Brain, Pawn, PlayerState, Id);
 
-		if (Action.bAttackRanged) // a real player shoots while placing pieces; build fights need the crossfire to keep going
+		if (Action.bAttackRanged && !bBuildingNow && !Brain.bBuildFacingThisTick) // do not fire while AimYaw/AimPitch are pointed at a freshly placed piece
 			FireShot(Brain, Pawn, PlayerState, Id);
 	}
 
@@ -16542,9 +19304,11 @@ namespace BotBrain
 				Brain.Posture.Request(CM::Healing, Now, 0.24f, 0.16f); // nervous crouch shiver
 			else if (Brain.State == EBotBrainState::Heal)
 				Brain.Posture.Request(CM::Healing, Now, 12.0f, Brain.CrouchTempo);
-			else if (Brain.bHasTarget && Brain.TargetKind == EBotTarget::Harvest)
+			// (only once it is there: the goal alone used to keep a bot crouched for the whole walk to it)
+			else if (Brain.bHasTarget && Brain.TargetKind == EBotTarget::Harvest && (BotOff(4096) || Dist2D(Pawn->GetActorLocation(), Brain.Target) < 320.0f))
 				Brain.Posture.Request(CM::Harvest, Now, 6.0f, Brain.CrouchTempo);
-			else if ((Brain.bHasTarget && (Brain.TargetKind == EBotTarget::Chest || Brain.TargetKind == EBotTarget::Pickup))
+			else if ((Brain.bHasTarget && (Brain.TargetKind == EBotTarget::Chest || Brain.TargetKind == EBotTarget::Pickup)
+					&& (BotOff(4096) || Dist2D(Pawn->GetActorLocation(), Brain.Target) < 260.0f))
 				|| BotRules::PickupWait(Now, Brain.PickupClaimAt))
 				Brain.Posture.Request(CM::Pickup, Now, 2.0f, Brain.CrouchTempo);
 			else
@@ -16736,6 +19500,7 @@ namespace BotBrain
 			ApplyStormDamage(Brain, Pawn, Pawn->GetActorLocation(), Now, Id);
 
 		// one-shot parts of the action must not repeat until the next decision
+		Brain.LastAction.bWarp = false;
 		Brain.LastAction.bJump = false;
 		Brain.LastAction.bFace = false;
 		Brain.LastAction.bSetPitch = false;
@@ -16744,6 +19509,7 @@ namespace BotBrain
 		Brain.LastAction.bSearchChest = false;
 		Brain.LastAction.bPickup = false;
 		Brain.LastAction.bEquip = false;
+		Brain.LastAction.bPlaceTrap = false; // once (it was tried on every tick until the next decision)
 		Brain.LastAction.bUseHeal = false;
 		Brain.LastAction.bEmote = false;
 		Brain.LastAction.bHarvest = false;

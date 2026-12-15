@@ -104,6 +104,13 @@ public:
 		return ReadBitfieldValue(bThankedBusDriverOffset, bThankedBusDriverFieldMask);
 	}
 
+	void SetThankedBusDriver()
+	{
+		static auto bThankedBusDriverOffset = GetOffset("bThankedBusDriver");
+		static auto bThankedBusDriverFieldMask = GetFieldMask(GetProperty("bThankedBusDriver"));
+		SetBitfieldValue(bThankedBusDriverOffset, bThankedBusDriverFieldMask, true);
+	}
+
 	bool& IsResurrectingNow()
 	{
 		static auto bResurrectingNowOffset = GetOffset("bResurrectingNow", false);

@@ -1033,7 +1033,7 @@ public:
 
 		if (!Controller || !Pawn || !PlayerState)
 		{
-			LOG_ERROR(LogBots, "Failed to spawn controller, pawn or playerstate ({} {})!", bool(__int64(Controller)), bool(__int64(Pawn)), bool(__int64(Controller->GetPlayerState())));
+			LOG_ERROR(LogBots, "Failed to spawn controller, pawn or playerstate ({} {} {})!", bool(__int64(Controller)), bool(__int64(Pawn)), bool(__int64(Controller ? Controller->GetPlayerState() : nullptr)));
 			return;
 		}
 
@@ -1170,13 +1170,14 @@ static inline void EnableBotServerSimulation(AController* Controller, AFortPlaye
 		static auto ActivateFn = FindObject<UFunction>(L"/Script/Engine.ActorComponent.Activate");
 
 		// The brain sets the bot's facing itself; the movement component must not also turn it towards its walking direction (it strafes while aiming).
-		for (auto FlagName : { "bOrientRotationToMovement", "bUseControllerDesiredRotation" })
-		{
-			const int FlagOffset = CharacterMovement->GetOffset(FlagName, false);
-			auto FlagProp = CharacterMovement->GetProperty(FlagName, false);
+		static const std::pair<int, void*> Turning[] = {
+			{ CharacterMovement->GetOffset("bOrientRotationToMovement", false), CharacterMovement->GetProperty("bOrientRotationToMovement", false) },
+			{ CharacterMovement->GetOffset("bUseControllerDesiredRotation", false), CharacterMovement->GetProperty("bUseControllerDesiredRotation", false) } };
 
-			if (FlagOffset != -1 && FlagProp)
-				CharacterMovement->SetBitfieldValue(FlagOffset, GetFieldMask(FlagProp), false);
+		for (const auto& Flag : Turning)
+		{
+			if (Flag.first != -1 && Flag.second)
+				CharacterMovement->SetBitfieldValue(Flag.first, GetFieldMask(Flag.second), false);
 		}
 
 		if (SetTickFn) { struct { bool bEnabled; } Params{ true }; CharacterMovement->ProcessEvent(SetTickFn, &Params); }
@@ -1227,6 +1228,39 @@ static inline AActor* GetCurrentAircraft(AFortGameStateAthena* GameState)
 
 	auto Aircrafts = GameState->GetPtr<TArray<AActor*>>(AircraftsOffset);
 	return Aircrafts->Num() > 0 ? Aircrafts->at(0) : nullptr;
+}
+
+// TeleportTo refuses a spot another pawn already occupies. Bots leaving the bus all start from the bus position, and bots dropped late share a
+// landing target (iter37: 40 refused late drops, 7 bots left on the spawn island after five tries). Spread the spots, widening each try, and as a
+// last resort move the pawn without a collision check: a bot high in the sky has nothing to overlap with.
+// Returns false only when the last resort was needed (the caller logs it).
+static inline bool PlaceBotInSky(APawn* Pawn, const FVector& Center)
+{
+	for (int Try = 0; Try < 8; ++Try)
+	{
+		const float Angle = BotBrain::RandRange(0.0f, 6.2831853f);
+		const float Radius = BotBrain::RandRange(0.0f, 500.0f + 200.0f * Try);
+		const FVector Spot{ Center.X + std::cos(Angle) * Radius, Center.Y + std::sin(Angle) * Radius, Center.Z + BotBrain::RandRange(-250.0f, 250.0f) };
+
+		if (Pawn->TeleportTo(Spot, FRotator()))
+			return true;
+	}
+
+	static auto SetLocationFn = FindObject<UFunction>(L"/Script/Engine.Actor.K2_SetActorLocation");
+
+	if (SetLocationFn)
+	{
+		std::vector<uint8_t> Params(SetLocationFn->GetPropertiesSize() + 64, 0);
+		static int NewLocationOffset = FindOffsetStruct("/Script/Engine.Actor.K2_SetActorLocation", "NewLocation");
+		static int SweepOffset = FindOffsetStruct("/Script/Engine.Actor.K2_SetActorLocation", "bSweep");
+		static int TeleportOffset = FindOffsetStruct("/Script/Engine.Actor.K2_SetActorLocation", "bTeleport");
+		*(FVector*)(Params.data() + NewLocationOffset) = Center;
+		Params[SweepOffset] = 0;
+		Params[TeleportOffset] = 1;
+		Pawn->ProcessEvent(SetLocationFn, Params.data());
+	}
+
+	return false;
 }
 
 // STEP-1 EXPERIMENT: a bare pawn driven by an AI controller (no inventory, name, team...), only to see whether the server simulates its movement.
@@ -1354,61 +1388,42 @@ namespace Bots
 			}
 		}
 
-		std::wstring Command = GetCommandLineW();
+		using RebootConfig::CommandArg;
+		using RebootConfig::HasFlag;
 
-		for (auto& Letter : Command)
-			Letter = (wchar_t)towlower(Letter);
-
-		auto Number = [&](const wchar_t* Name, float& Out) -> bool
+		auto Number = [](const wchar_t* Name, float& Out) -> bool
 		{
-			const size_t At = Command.find(Name);
+			const wchar_t* Text = RebootConfig::CommandArg(Name);
 
-			if (At == std::wstring::npos)
+			if (!Text)
 				return false;
 
-			Out = (float)_wtof(Command.c_str() + At + wcslen(Name));
+			Out = (float)_wtof(Text);
 			return true;
 		};
 
 		float Value = 0.0f;
-		gTest.bEnabled = gTest.bEnabled || Command.find(L"-bot_test") != std::wstring::npos;
-		gTest.bExit = gTest.bExit || Command.find(L"-bot_exit") != std::wstring::npos;
-		gTest.bNavBuild = gTest.bNavBuild || Command.find(L"-bot_navbuild") != std::wstring::npos;
+		gTest.bEnabled = gTest.bEnabled || HasFlag(L"-bot_test");
+		gTest.bExit = gTest.bExit || HasFlag(L"-bot_exit");
+		gTest.bNavBuild = gTest.bNavBuild || HasFlag(L"-bot_navbuild");
 		// -BOT_NAVEXPERIMENT: read-only probe of the map's navigation system (NavProbe log).
 		// -BOT_NAVMESH: actually create the Athena mesh/invokers and route with it (grid stays as fallback).
-		gNavExperiment = gNavExperiment || Command.find(L"-bot_navexperiment") != std::wstring::npos;
-		gNavMesh = gNavMesh || Command.find(L"-bot_navmesh") != std::wstring::npos;
-		if (Command.find(L"-bot_nomesh") != std::wstring::npos) gNavMesh = false;
+		gNavExperiment = gNavExperiment || HasFlag(L"-bot_navexperiment");
+		gNavMesh = gNavMesh || HasFlag(L"-bot_navmesh");
+		if (HasFlag(L"-bot_nomesh") || !RebootConfig::Get().Bots.bNavMesh) gNavMesh = false;
 		// -BOT_NOAINPUT: A/B switch for the native AI sense/nav inputs (noise, damage, reachable points)
-		if (Command.find(L"-bot_noainput") != std::wstring::npos) gEngineAINoise = false;
+		if (HasFlag(L"-bot_noainput")) gEngineAINoise = false;
 
 		if (Number(L"-bot_count=", Value)) gTest.BotCount = (int)Value;
 		if (Number(L"-bot_fill=", Value)) gTest.FillTotal = (int)Value;
 
+		if (const wchar_t* Playlist = CommandArg(L"-bot_playlist="); Playlist && *Playlist)
 		{
-			// the playlist keeps its capital letters, so it is read from the original command line
-			std::wstring Original = GetCommandLineW();
-			const size_t At = Command.find(L"-bot_playlist=");
-
-			if (At != std::wstring::npos)
-			{
-				size_t Start = At + wcslen(L"-bot_playlist="), End = Start;
-
-				while (End < Original.size() && Original[End] != L' ' && Original[End] != L'"')
-					++End;
-
-				gTest.Playlist.clear();
-
-				for (size_t i = Start; i < End; ++i)
-					gTest.Playlist += (char)Original[i];
-
-				if (!gTest.Playlist.empty())
-				{
-					PlaylistName = gTest.Playlist;
-					LOG_INFO(LogBots, "BotTest: playlist {}", PlaylistName);
-				}
-			}
+			gTest.Playlist = RebootConfig::Narrow(Playlist);
+			PlaylistName = gTest.Playlist;
+			LOG_INFO(LogBots, "BotTest: playlist {}", PlaylistName);
 		}
+
 		if (Number(L"-bot_bus_delay=", Value)) gTest.BusDelay = Value;
 		if (Number(L"-bot_max_seconds=", Value)) gTest.MaxSeconds = Value;
 		if (Number(L"-bot_skill=", Value)) gSkillFixed = Value;
@@ -2612,7 +2627,7 @@ namespace Bots
 
 		if (ActorsNum == 0)
 		{
-			// LOG_INFO(LogDev, "No Actors!");
+			PlayerStarts.Free();
 			return;
 		}
 
@@ -2645,7 +2660,7 @@ namespace Bots
 
 		for (int i = 0; i < AmountOfBots; ++i)
 		{
-			AActor* PlayerStart = PlayerStarts.at(std::rand() % (PlayerStarts.size() - 1));
+			AActor* PlayerStart = PlayerStarts.at(std::rand() % PlayerStarts.size());
 
 			if (!PlayerStart)
 				break;
@@ -2653,6 +2668,8 @@ namespace Bots
 			gPendingBotSpawns.push_back({ PlayerStart, Due });
 			Due += Gap;
 		}
+
+		PlayerStarts.Free();
 
 		LOG_INFO(LogBots, "BotQueue: {} bots queued, one every {:.2f} s, the last one in {:.0f} s ({})", (int)gPendingBotSpawns.size(), Gap, gPendingBotSpawns.empty() ? 0.0 : gPendingBotSpawns.back().Due - Now, bFill ? "fill" : "match start");
 	}
@@ -2670,13 +2687,16 @@ namespace Bots
 		if (gPendingBotSpawns.empty())
 			return;
 
+		// A bot takes about 50 ms to spawn, so all of them in one frame freezes the server for about five seconds. That is still the default, because bots
+		// spread over several frames all show the same name on clients. With a budget a frame spawns bots until it
+		// is used up (reboot.ini Bots.SpawnBudgetMs, 0 = all at once), at least one. Once the bus has gone the rest get four times the budget.
 		auto GameState = Cast<AFortGameStateAthena>(GetWorld()->GetGameState());
 		const bool bBusGone = GameState && (GameState->GetGamePhase() == EAthenaGamePhase::Aircraft || GameState->GetGamePhase() == EAthenaGamePhase::SafeZones);
-		(void)bBusGone;
-		const int PerFrame = 1000; // all of them in this frame
+		const double Budget = RebootConfig::Get().Bots.SpawnBudgetMs * (bBusGone ? 4.0 : 1.0);
+		const double FrameStart = BotBrain::PerfNow();
 		int Done = 0;
 
-		for (; Done < PerFrame && !gPendingBotSpawns.empty() && gPendingBotSpawns.front().Due <= Now; ++Done)
+		for (; !gPendingBotSpawns.empty() && gPendingBotSpawns.front().Due <= Now && (Done == 0 || Budget <= 0.0 || BotBrain::PerfNow() - FrameStart < Budget); ++Done)
 		{
 			AActor* PlayerStart = gPendingBotSpawns.front().PlayerStart;
 			gPendingBotSpawns.pop_front();
@@ -2688,7 +2708,15 @@ namespace Bots
 				return;
 			}
 
+			const BotSpawnTimes Before = gSpawnTimes;
+			const double SpawnStart = BotBrain::PerfNow();
 			auto NewBot = SpawnBot(PlayerStart->GetTransform(), PlayerStart);
+			const double Took = BotBrain::PerfNow() - SpawnStart;
+
+			if (Took > 200.0)
+				LOG_INFO(LogBots, "BotHitch: spawning one bot took {:.0f} ms (actors {:.0f}, name/team {:.0f}, abilities {:.0f}, inventory {:.0f}, skin {:.0f}, rest {:.0f})", Took,
+					gSpawnTimes.Actors - Before.Actors, gSpawnTimes.Setup - Before.Setup, gSpawnTimes.Abilities - Before.Abilities, gSpawnTimes.Inventory - Before.Inventory,
+					gSpawnTimes.Skin - Before.Skin, gSpawnTimes.Rest - Before.Rest);
 
 			if (!NewBot)
 			{
@@ -3161,7 +3189,7 @@ namespace Bots
 		{
 			Text = *(wchar_t**)(TemplateObject + 24);
 			Length = *(int*)(TemplateObject + 32);
-			bSane = Length >= 8 && Length <= 64 && Readable(Text, Length * 2) && Text[Length - 1] == 0;
+			bSane = Length >= 9 && Length <= 64 && Readable(Text, Length * 2) && Text[Length - 1] == 0;
 
 			for (int i = 0; bSane && i < Length - 1; ++i)
 				bSane = Text[i] >= 0x20 && Text[i] < 0x7f;
@@ -3335,6 +3363,9 @@ namespace Bots
 	{
 		Bot.bDead = true;
 
+		// Always prune dead pawn/controller from BotRegistry so recycled UE addresses never alias a human player.
+		BotRegistry::UnregisterBot(DeadPawnKey, Bot.Controller);
+
 		auto Controller = Cast<AFortPlayerControllerAthena>(Bot.Controller);
 		auto DeadState = Cast<AFortPlayerStateAthena>(Bot.PlayerState);
 
@@ -3342,6 +3373,14 @@ namespace Bots
 
 		if (!Controller || !Addresses::RemoveFromAlivePlayers)
 		{
+			BotBrain::gDeathReports.erase(DeadPawnKey);
+			BotBrain::gLastDamager.erase(DeadPawnKey);
+			BotBrain::gLastDamageTime.erase(DeadPawnKey);
+			BotBrain::gFallTime.erase(DeadPawnKey);
+			BotBrain::gLastWeaponPath.erase(DeadPawnKey);
+			BotBrain::gThreatPos.erase(DeadPawnKey);
+			BotBrain::gThreatTime.erase(DeadPawnKey);
+			BotBrain::gThreatPawn.erase(DeadPawnKey);
 			LOG_WARN(LogBots, "Bot #{} death: no controller or RemoveFromAlivePlayers address, PlayersLeft not updated", Bot.Id);
 			return;
 		}
@@ -3514,7 +3553,7 @@ namespace Bots
 			{
 				auto& ItemInstances = WorldInventory->GetItemList().GetItemInstances();
 				std::vector<std::pair<FGuid, int>> ToRemove;
-				int Dropped = 0;
+				int Dropped = 0, Materials = 0;
 
 				for (int i = 0; i < ItemInstances.Num(); ++i)
 				{
@@ -3526,8 +3565,15 @@ namespace Bots
 					auto ItemEntry = ItemInstance->GetItemEntry();
 					auto WorldItemDefinition = Cast<UFortWorldItemDefinition>(ItemEntry->GetItemDefinition());
 
-					if (!WorldItemDefinition || !WorldItemDefinition->CanBeDropped() || ItemEntry->GetCount() <= 0)
+					// materials fall with the rest, as a player's do
+					static auto ResourceClass = FindObject<UClass>(L"/Script/FortniteGame.FortResourceItemDefinition");
+					const bool bMaterial = WorldItemDefinition && ResourceClass && WorldItemDefinition->IsA(ResourceClass);
+
+					if (!WorldItemDefinition || (!bMaterial && !WorldItemDefinition->CanBeDropped()) || ItemEntry->GetCount() <= 0)
 						continue;
+
+					if (bMaterial)
+						Materials += ItemEntry->GetCount();
 
 					PickupCreateData CreateData;
 					CreateData.bToss = true;
@@ -3548,8 +3594,11 @@ namespace Bots
 
 				static int Logged = 0;
 
-				if (++Logged <= 12)
-					LOG_INFO(LogBots, "Bot #{} dropped {} item stacks where it died", Bot.Id, Dropped);
+				static int LoggedMaterials = 0;
+
+				// the first deaths are mostly empty-handed: keep some lines for the ones that had something to leave
+				if (++Logged <= 12 || (Materials > 0 && ++LoggedMaterials <= 30))
+					LOG_INFO(LogBots, "Bot #{} dropped {} item stacks where it died, {} materials", Bot.Id, Dropped, Materials);
 			}
 		}
 
@@ -3569,6 +3618,7 @@ namespace Bots
 	{
 		double LastStart = 0.0, NextLog = 0.0, IntervalMax = 0.0;
 		double TickTotal = 0.0, TickMax = 0.0, BrainTotal = 0.0, BrainMax = 0.0, BrainFrame = 0.0;
+		double LastDuration = 0.0, SpawnSince = 0.0;
 		int Frames = 0;
 	};
 
@@ -3591,7 +3641,15 @@ namespace Bots
 			Start = PerfNowMs();
 
 			if (gPerf.LastStart > 0.0)
-				gPerf.IntervalMax = (std::max)(gPerf.IntervalMax, Start - gPerf.LastStart);
+			{
+				const double Gap = Start - gPerf.LastStart;
+				gPerf.IntervalMax = (std::max)(gPerf.IntervalMax, Gap);
+
+				if (Gap > 400.0)
+					LOG_INFO(LogBots, "BotHitch: {:.0f} ms between frames: last frame's bot tick {:.0f}, spawning since then {:.0f}, the rest is the game itself", Gap, gPerf.LastDuration, gPerf.SpawnSince);
+			}
+
+			gPerf.SpawnSince = 0.0;
 
 			gPerf.LastStart = Start;
 			gPerf.BrainFrame = 0.0;
@@ -3601,6 +3659,7 @@ namespace Bots
 		{
 			const double Now = PerfNowMs();
 			const double Duration = Now - Start;
+			gPerf.LastDuration = Duration;
 			++gPerf.Frames;
 			gPerf.TickTotal += Duration;
 			gPerf.TickMax = (std::max)(gPerf.TickMax, Duration);
@@ -3645,11 +3704,20 @@ namespace Bots
 	{
 		// extreme bot-test diagnostics: kept in the code permanently, silent in normal matches
 		gBotDiag = TestOptions().bEnabled;
+		gBotWatch = RebootConfig::Get().Bots.bWatch;
 
 		if (RebootConfig::Get().Bots.bEnabled)
+		{
+			TestOptions(); // the -BOT_NAV* switches must be read before the map is
+			BotBrain::StartNavLoad(); // the cached map is read in the background, long before the first bot needs it
 			PreloadBotHeroes(); // the coming bots' skins, a few at a time during warmup
+		}
 
-		DrainPendingSpawns((float)UGameplayStatics::GetTimeSeconds(GetWorld())); // the queued bots arrive when their time comes
+		{
+			const double SpawnStart = PerfNowMs();
+			DrainPendingSpawns((float)UGameplayStatics::GetTimeSeconds(GetWorld())); // the queued bots arrive when their time comes
+			gPerf.SpawnSince += PerfNowMs() - SpawnStart;
+		}
 
 		if (AllPlayerBotsToTick.size() == 0)
 		{
@@ -3687,13 +3755,16 @@ namespace Bots
 
 			for (auto& PlayerBot : AllPlayerBotsToTick)
 			{
-				if (PlayerBot.Pawn && PlayerBot.Pawn->IsValidLowLevel() && !PlayerBot.Pawn->IsActorBeingDestroyed())
+				if (!PlayerBot.bDead && PlayerBot.Pawn && PlayerBot.Pawn->IsValidLowLevel() && !PlayerBot.Pawn->IsActorBeingDestroyed())
 					NavPawns.push_back(PlayerBot.Pawn);
 			}
 
 			NavProbe(TickNow, NavPawns);
 			AiProbe(TickNow, NavPawns);
-			NavMeshSetup(TickNow, NavPawns);
+			{
+				BotBrain::HitchTimer Timer("navmesh setup");
+				NavMeshSetup(TickNow, NavPawns);
+			}
 			BotBrain::RecordSession(TickNow);
 
 			if (!NavPawns.empty())
@@ -3759,11 +3830,41 @@ namespace Bots
 		gTracesFrame = 0;
 		static size_t RotateStart = 0;
 		const size_t BotCount = AllPlayerBotsToTick.size();
-		RotateStart = (RotateStart + 7) % BotCount; // a different bot goes first each frame, so the budget does not always run out on the same ones
+		RotateStart = BotCount > 0 ? (RotateStart + 1) % BotCount : 0; // +1 is coprime to every BotCount (unlike +7 with 98 bots)
 
-		for (size_t BotIndex = 0; BotIndex < BotCount; ++BotIndex)
+		// Two-tier scheduling: bots in Engage/Retreat/Heal or recently hurt run first so non-combat bots
+		// never starve active fights of gDecisionBudgetMs or gTraceBudget.
+		static std::vector<size_t> TickOrder;
+		TickOrder.clear();
+		TickOrder.reserve(BotCount);
+
+		for (size_t i = 0; i < BotCount; ++i)
 		{
-			auto& PlayerBot = AllPlayerBotsToTick[(RotateStart + BotIndex) % BotCount];
+			const size_t Idx = (RotateStart + i) % BotCount;
+			const auto& B = AllPlayerBotsToTick[Idx];
+			if (B.bDead) continue;
+			const bool bPriority = B.Brain.State == EBotBrainState::Engage
+				|| B.Brain.State == EBotBrainState::Retreat
+				|| B.Brain.State == EBotBrainState::Heal
+				|| (TickNow - B.Brain.HurtAt < 4.0f);
+			if (bPriority) TickOrder.push_back(Idx);
+		}
+
+		for (size_t i = 0; i < BotCount; ++i)
+		{
+			const size_t Idx = (RotateStart + i) % BotCount;
+			const auto& B = AllPlayerBotsToTick[Idx];
+			if (B.bDead) continue;
+			const bool bPriority = B.Brain.State == EBotBrainState::Engage
+				|| B.Brain.State == EBotBrainState::Retreat
+				|| B.Brain.State == EBotBrainState::Heal
+				|| (TickNow - B.Brain.HurtAt < 4.0f);
+			if (!bPriority) TickOrder.push_back(Idx);
+		}
+
+		for (size_t Idx : TickOrder)
+		{
+			auto& PlayerBot = AllPlayerBotsToTick[Idx];
 			auto CurrentPlayer = PlayerBot.Controller;
 
 			if (!CurrentPlayer || CurrentPlayer->IsActorBeingDestroyed())
@@ -3816,37 +3917,10 @@ namespace Bots
 
 					if (CurrentPawn && !CurrentPawn->IsActorBeingDestroyed())
 					{
-						// TeleportTo refuses a spot another pawn already occupies, and every bot leaves from the same bus position: 26 of 94 bots
-						// stayed on the spawn island (then "glided" down at once and fought each other with pickaxes on the floor of the bus phase).
-						// Spread the exit spots and try again if one is taken; as a last resort move the pawn without any collision check.
-						bool bMoved = false;
-
-						for (int Try = 0; Try < 8 && !bMoved; ++Try)
-						{
-							const float Angle = BotBrain::RandRange(0.0f, 6.2831853f);
-							const float Radius = BotBrain::RandRange(0.0f, 500.0f + 200.0f * Try);
-							const FVector Spot{ BusLoc.X + std::cos(Angle) * Radius, BusLoc.Y + std::sin(Angle) * Radius, BusLoc.Z + BotBrain::RandRange(-250.0f, 250.0f) };
-							bMoved = CurrentPawn->TeleportTo(Spot, FRotator());
-						}
-
-						if (!bMoved)
-						{
-							static auto SetLocationFn = FindObject<UFunction>(L"/Script/Engine.Actor.K2_SetActorLocation");
-
-							if (SetLocationFn)
-							{
-								std::vector<uint8_t> Params(SetLocationFn->GetPropertiesSize() + 64, 0);
-								static int NewLocationOffset = FindOffsetStruct("/Script/Engine.Actor.K2_SetActorLocation", "NewLocation");
-								static int SweepOffset = FindOffsetStruct("/Script/Engine.Actor.K2_SetActorLocation", "bSweep");
-								static int TeleportOffset = FindOffsetStruct("/Script/Engine.Actor.K2_SetActorLocation", "bTeleport");
-								*(FVector*)(Params.data() + NewLocationOffset) = BusLoc;
-								Params[SweepOffset] = 0;
-								Params[TeleportOffset] = 1;
-								CurrentPawn->ProcessEvent(SetLocationFn, Params.data());
-							}
-
+						// Every bot leaves from the same bus position: 26 of 94 bots once stayed on the spawn island (then "glided" down at once and
+						// fought each other with pickaxes on the floor of the bus phase). PlaceBotInSky spreads the exit spots.
+						if (!PlaceBotInSky(CurrentPawn, BusLoc))
 							LOG_WARN(LogBots, "BotJump #{}: every teleport to the bus was refused, moved it without a collision check", PlayerBot.Id);
-						}
 
 						static auto CharacterMovementOffset = CurrentPawn->GetOffset("CharacterMovement");
 
@@ -3890,12 +3964,13 @@ namespace Bots
 				PlayerBot.bJumpedFromBus = true;
 
 				const FVector Drop = BotBrain::PickLateDropLocation(PlayerBot.Brain, FVector(), PlayerBot.Id);
-				const bool bTeleported = CurrentPawn->TeleportTo(Drop, FRotator());
+				// Bots dropped late often share a landing target, and TeleportTo refuses a spot another pawn holds (iter37: 40 refusals).
+				const bool bTeleported = PlaceBotInSky(CurrentPawn, Drop);
 				const FVector Placed = CurrentPawn->GetActorLocation();
 
-				// TeleportTo can be refused (and its answer was never looked at): the bot then "landed" a second later where it stood, on the spawn island,
+				// A refused teleport used to go unnoticed: the bot then "landed" a second later where it stood, on the spawn island,
 				// 125000 units from the map, and walked into the storm (bots 36 and 42 in iter6b). Check, and try again a few times.
-				if ((!bTeleported || std::fabs(Placed.X - Drop.X) > 3000.0f || std::fabs(Placed.Y - Drop.Y) > 3000.0f) && PlayerBot.LateDropTries < 5)
+				if ((std::fabs(Placed.X - Drop.X) > 3000.0f || std::fabs(Placed.Y - Drop.Y) > 3000.0f) && PlayerBot.LateDropTries < 5)
 				{
 					++PlayerBot.LateDropTries;
 					PlayerBot.bJumpedFromBus = false; // the next tick picks a spot and tries again
@@ -3960,11 +4035,10 @@ namespace Bots
 				} */
 			}	
 
-			if (PlayerBot.bIsAthenaController && CurrentPlayerState->IsInAircraft() && !CurrentPlayerState->HasThankedBusDriver())
-			{
-				static auto ServerThankBusDriverFn = FindObject<UFunction>(L"/Script/FortniteGame.FortPlayerControllerAthena.ServerThankBusDriver");
-				CurrentPlayer->ProcessEvent(ServerThankBusDriverFn);
-			}
+			// A bot's AI controller has no ServerThankBusDriver. All that call does for others is set this replicated flag (the client writes the
+			// kill feed line when it arrives), so set it once the bot has left the bus.
+			if (PlayerBot.bJumpedFromBus && !CurrentPlayerState->HasThankedBusDriver())
+				CurrentPlayerState->SetThankedBusDriver();
 
 			BOT_CRUMB("Tick:bot-brain", PlayerBot.Id);
 			const double BrainStart = PerfNowMs();

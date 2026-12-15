@@ -28,6 +28,14 @@ namespace BotRegistry
 		return BotControllers.find(Controller) != BotControllers.end();
 	}
 
+	inline void UnregisterBot(void* Pawn, void* Controller)
+	{
+		if (Pawn)
+			ControllerByPawn.erase(Pawn);
+		if (Controller)
+			BotControllers.erase(Controller);
+	}
+
 	// The pawn's own controller if it has one, otherwise the controller of the bot that owns the pawn.
 	inline AController* ControllerFor(APawn* Pawn)
 	{
@@ -38,6 +46,11 @@ namespace BotRegistry
 			return Controller;
 
 		auto Found = ControllerByPawn.find(Pawn);
-		return Found != ControllerByPawn.end() ? Found->second : nullptr;
+		if (Found == ControllerByPawn.end() || !Found->second)
+			return nullptr;
+		auto* CtrlActor = reinterpret_cast<AActor*>(Found->second);
+		if (!CtrlActor->IsValidLowLevel() || CtrlActor->IsActorBeingDestroyed())
+			return nullptr;
+		return Found->second;
 	}
 }

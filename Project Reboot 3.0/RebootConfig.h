@@ -11,7 +11,9 @@
 // (case does not matter; a value with spaces goes in quotes). These win over the file and over the older -BOT_* flags' defaults from the file.
 
 #include <Windows.h>
+#include <shellapi.h>
 #include <string>
+#include <vector>
 #include <fstream>
 #include <cwctype>
 #include <cstdlib>
@@ -24,12 +26,15 @@ namespace RebootConfig
 		bool bEnabled = true;       // master switch: false = no bot is spawned, filled or ticked
 		int Count = 1;              // bots added at match start when nobody asks for more (the "Amount of bots to spawn" field of the window)
 		int Fill = -1;              // add bots just before the bus up to this many players in all (like a real match), -1 = off
+		float SpawnBudgetMs = 0.0f; // time a server frame may spend spawning bots (at least one a frame), 0 = all in one frame (spreading them breaks the names on clients)
 		float Skill = -1.0f;        // aim skill of every bot, -1 = each bot rolls its own
 		bool bTest = false;         // bots-only match: the bus starts on its own
 		float BusDelay = 20.0f;     // test: seconds between the bots appearing and the bus
 		float MaxSeconds = 900.0f;  // test: it ends after this long
 		bool bExit = false;         // test: close the server when it ends
+		bool bWatch = false;        // watch mode: bots leave human players alone (autoimprove/watch.sh), so the person can walk among them and watch
 		bool bNavBuild = false;     // explore the navigation map, save it and close
+		bool bNavMesh = true;       // the engine navigation mesh next to the bots' own grid; building it freezes the server for a few seconds once
 		std::string Playlist;       // playlist to play, empty = the default
 		std::string NameMode = "csv";        // where bot names come from: csv = the NameFile below, autogen = made up from two word lists (Shadow Wolf42)
 		std::string NameFile = "bot_names.csv"; // the csv names: one per line, first column, # starts a comment; a relative path is next to reboot.ini
@@ -85,6 +90,10 @@ namespace RebootConfig
 			"[Bots]\r\n"
 			"; false = no bots at all (none spawned, none filled, none ticked)\r\n"
 			"Enabled=true\r\n"
+			"; time a server frame may spend spawning bots (ms, at least one bot a frame), 0 = all in one frame. Above 0 clients show one name for every bot\r\n"
+			"SpawnBudgetMs=0\r\n"
+			"; false = no engine navigation mesh: no one-off freeze of some seconds after the bots appear, routes come from the bots' own grid only\r\n"
+			"NavMesh=true\r\n"
 			"; bots added at match start (the 'Amount of bots to spawn' field of the window)\r\n"
 			"Count=1\r\n"
 			"; fill the match with bots just before the bus up to this many players in all, -1 = off\r\n"
@@ -132,6 +141,49 @@ namespace RebootConfig
 
 	inline std::wstring Widen(const std::string& In) { return std::wstring(In.begin(), In.end()); }
 
+	inline std::string Narrow(const std::wstring& In)
+	{
+		std::string Out;
+		for (auto Letter : In) Out += (char)Letter;
+		return Out;
+	}
+
+	// the arguments, split once the way Windows does it (quotes handled), kept until exit
+	inline const std::vector<std::wstring>& CommandLineArgs()
+	{
+		static const std::vector<std::wstring> Args = []
+		{
+			int Count = 0;
+			wchar_t** Raw = CommandLineToArgvW(GetCommandLineW(), &Count);
+			std::vector<std::wstring> Out;
+			for (int i = 1; i < Count; ++i) Out.emplace_back(Raw[i]);
+			LocalFree(Raw);
+			return Out;
+		}();
+
+		return Args;
+	}
+
+	// the value of a "-name=value" argument, ignoring case; nullptr if it is not there
+	inline const wchar_t* CommandArg(const std::wstring& Prefix)
+	{
+		for (const auto& Arg : CommandLineArgs())
+			if (_wcsnicmp(Arg.c_str(), Prefix.c_str(), Prefix.size()) == 0)
+				return Arg.c_str() + Prefix.size();
+
+		return nullptr;
+	}
+
+	// true if "-name" is there on its own, ignoring case
+	inline bool HasFlag(const wchar_t* Name)
+	{
+		for (const auto& Arg : CommandLineArgs())
+			if (_wcsicmp(Arg.c_str(), Name) == 0)
+				return true;
+
+		return false;
+	}
+
 	inline Config Load()
 	{
 		Config Out;
@@ -143,19 +195,7 @@ namespace RebootConfig
 		Out.Path = Dir + L"reboot.ini";
 
 		// -REBOOT_INI=<path>
-		{
-			const std::wstring Original = GetCommandLineW();
-			std::wstring Lower = Original;
-			for (auto& Letter : Lower) Letter = (wchar_t)towlower(Letter);
-			const size_t At = Lower.find(L"-reboot_ini=");
-
-			if (At != std::wstring::npos)
-			{
-				size_t Start = At + 12, End = Start;
-				while (End < Original.size() && Original[End] != L' ' && Original[End] != L'"') ++End;
-				Out.Path = Original.substr(Start, End - Start);
-			}
-		}
+		if (const wchar_t* Path = CommandArg(L"-reboot_ini=")) Out.Path = Path;
 
 		if (GetFileAttributesW(Out.Path.c_str()) == INVALID_FILE_ATTRIBUTES)
 		{
@@ -163,46 +203,11 @@ namespace RebootConfig
 			if (File) File << DefaultText();
 		}
 
-		const std::wstring CommandLine = GetCommandLineW();
-		std::wstring LowerCommandLine = CommandLine;
-		for (auto& Letter : LowerCommandLine) Letter = (wchar_t)towlower(Letter);
-
 		auto Text = [&](const wchar_t* Section, const wchar_t* Key, const std::string& Default) -> std::string
 		{
 			// -reboot.<section>.<key>=value on the command line
-			{
-				std::wstring Name = std::wstring(L"-reboot.") + Section + L"." + Key + L"=";
-				for (auto& Letter : Name) Letter = (wchar_t)towlower(Letter);
-
-				size_t At = 0;
-				while ((At = LowerCommandLine.find(Name, At)) != std::wstring::npos)
-				{
-					if (At == 0 || LowerCommandLine[At - 1] == L' ' || LowerCommandLine[At - 1] == L'\t' || LowerCommandLine[At - 1] == L'"') break;
-					At += Name.size();
-				}
-
-				if (At != std::wstring::npos)
-				{
-					size_t Start = At + Name.size(), End = Start;
-					std::wstring Value;
-
-					if (Start < CommandLine.size() && CommandLine[Start] == L'"')
-					{
-						End = CommandLine.find(L'"', Start + 1);
-						if (End == std::wstring::npos) End = CommandLine.size();
-						Value = CommandLine.substr(Start + 1, End - Start - 1);
-					}
-					else
-					{
-						while (End < CommandLine.size() && CommandLine[End] != L' ' && CommandLine[End] != L'\t' && CommandLine[End] != L'"') ++End;
-						Value = CommandLine.substr(Start, End - Start);
-					}
-
-					std::string Narrow;
-					for (auto Letter : Value) Narrow += (char)Letter;
-					return Narrow;
-				}
-			}
+			if (const wchar_t* Value = CommandArg(std::wstring(L"-reboot.") + Section + L"." + Key + L"="))
+				return Narrow(Value);
 
 			wchar_t Buffer[1024] = {};
 			GetPrivateProfileStringW(Section, Key, Widen(Default).c_str(), Buffer, 1024, Out.Path.c_str());
@@ -212,9 +217,7 @@ namespace RebootConfig
 			if (const size_t Semi = Value.find(L" ;"); Semi != std::wstring::npos) Value = Value.substr(0, Semi);
 			while (!Value.empty() && iswspace(Value.back())) Value.pop_back();
 
-			std::string Narrow;
-			for (auto Letter : Value) Narrow += (char)Letter;
-			return Narrow;
+			return Narrow(Value);
 		};
 		auto Number = [&](const wchar_t* Section, const wchar_t* Key, double Default) -> double
 		{
@@ -240,7 +243,10 @@ namespace RebootConfig
 		Out.Bots.BusDelay = (float)Number(L"Bots", L"BusDelay", Out.Bots.BusDelay);
 		Out.Bots.MaxSeconds = (float)Number(L"Bots", L"MaxSeconds", Out.Bots.MaxSeconds);
 		Out.Bots.bExit = Flag(L"Bots", L"Exit", Out.Bots.bExit);
+		Out.Bots.SpawnBudgetMs = (float)Number(L"Bots", L"SpawnBudgetMs", Out.Bots.SpawnBudgetMs);
+		Out.Bots.bWatch = Flag(L"Bots", L"Watch", Out.Bots.bWatch);
 		Out.Bots.bNavBuild = Flag(L"Bots", L"NavBuild", Out.Bots.bNavBuild);
+		Out.Bots.bNavMesh = Flag(L"Bots", L"NavMesh", Out.Bots.bNavMesh);
 		Out.Bots.Playlist = Text(L"Bots", L"Playlist", "");
 		Out.Bots.NameMode = Text(L"Bots", L"NameMode", "csv");
 		Out.Bots.NameFile = Text(L"Bots", L"NameFile", "bot_names.csv");

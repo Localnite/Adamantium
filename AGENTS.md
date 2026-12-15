@@ -10,6 +10,7 @@ A Windows C++ **DLL** injected into a Fortnite game exe to turn it into a dedica
   - `msbuild . /p:AboveS20=TRUE /t:Clean,Build /p:Configuration=Release`  (≥ S20 build)
   - Artifacts from `x64/Release/`; `Build/` is the local output dir (both gitignored).
 - Linux: `./build-linux.sh` (msvc-wine). It **pins `/p:PlatformToolset=v145`** because the committed vcxproj says v143 and local MSBuild 18 resolves 14.51 → MSB8052. Requires msvc-wine under `~/msvc-wine`.
+- **Post-build install**: Always copy the built DLL into the launcher folder after building: `cp "Build/Project Reboot 3.0.dll" ~/localnite-launcher/"Project Reboot 3.0.dll"`.
 - `ABOVE_S20` is a compile-time switch. Without it, the DLL requires Fortnite ≤ 20; with it, ≥ 20; a mismatch pops a MessageBox and aborts in `dllmain.cpp` `Main()`. The `aboveS20` branch is auto-generated from `master` by `.github/workflows/aboveS20.yml` (prepends `#define ABOVE_S20` to `inc.h`). CI builds `master`.
 - vcxproj quirk: `AboveS20` defines bare `ABOVE_S20` in 3 configs but `ABOVE_S20=$(AboveS20)` in `Release|x64` (the config CI uses).
 - Only x64 configs link fmt/spdlog/curl/zlib/MinHook from `vendor/`; Win32 configs link just MinHook. C++ latest, `/utf-8` on x64, no PCH. `UnrealEngine.cpp` is listed under `<None>` — edits to it do not affect the build.

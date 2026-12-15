@@ -479,6 +479,16 @@ def main():
             if key in a and num(a[key], -1) >= 0:
                 metrics["aim_" + key] = num(a[key])
 
+    # ---- turning while walking about (outside fights): the "sudden turns" the user saw (TM sum walkturn, iter38+) ----
+    wt = [kv for kv, raw in tm["sum"] if kv.get("_sub") == "walkturn"]
+    if wt:
+        w = wt[-1]
+        emit(f"- walking turns (outside fights, moving): turn rate median {w.get('median')} p90 {w.get('p90')} p99 {w.get('p99')} deg/s; "
+             f"sharp turns (over 300 deg/s) {w.get('sharp')}, {w.get('sharp_per_min')} a minute of walking")
+        for key in ("p90", "p99", "sharp_per_min"):
+            if key in w and num(w[key], -1) >= 0:
+                metrics["walk_turn_" + key] = num(w[key])
+
     # ---- storm, landing, noticing, vehicles (TM sum ...) ----
     def last_sum(sub):
         found = [kv for kv, raw in tm["sum"] if kv.get("_sub") == sub]

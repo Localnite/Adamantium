@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include "RebootConfig.h"
 
 namespace ProdMatch
 {
@@ -46,50 +47,12 @@ namespace ProdMatch
 	inline Options Parse()
 	{
 		Options Out;
-		const std::wstring Original = GetCommandLineW();
-		std::wstring Lower = Original;
+		Out.bEnabled = RebootConfig::HasFlag(L"-prod_match");
 
-		for (auto& Letter : Lower)
-			Letter = (wchar_t)towlower(Letter);
-
-		auto IsBoundary = [&](size_t At) { return At >= Lower.size() || Lower[At] == L' ' || Lower[At] == L'"' || Lower[At] == L'\t'; };
-
-		// "-prod_match" must not be mistaken for the start of "-prod_match_id="
+		auto Text = [](const wchar_t* Name) -> std::string
 		{
-			const std::wstring Flag = L"-prod_match";
-			size_t At = 0;
-
-			while ((At = Lower.find(Flag, At)) != std::wstring::npos)
-			{
-				if (IsBoundary(At + Flag.size()))
-				{
-					Out.bEnabled = true;
-					break;
-				}
-
-				At += Flag.size();
-			}
-		}
-
-		auto Text = [&](const wchar_t* Name) -> std::string
-		{
-			const size_t At = Lower.find(Name);
-
-			if (At == std::wstring::npos)
-				return {};
-
-			const size_t Start = At + wcslen(Name);
-			size_t End = Start;
-
-			while (End < Original.size() && Original[End] != L' ' && Original[End] != L'"' && Original[End] != L'\t')
-				++End;
-
-			std::string Value;
-
-			for (size_t i = Start; i < End; ++i)
-				Value += (char)Original[i];
-
-			return Value;
+			const wchar_t* Value = RebootConfig::CommandArg(Name);
+			return Value ? RebootConfig::Narrow(Value) : std::string();
 		};
 
 		auto Number = [&](const wchar_t* Name, float& Value)

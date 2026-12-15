@@ -129,9 +129,9 @@ namespace BotRules
 		double X = 0.0, Y = 0.0;
 		double Until = 0.0;
 		bool Active(double Now) const { return Now < Until; }
-		bool Offer(double X_, double Y_, double Now, double Seconds = 8.0)
+		bool Offer(double X_, double Y_, double Now, double Seconds = 8.0, bool bForce = false)
 		{
-			if (Active(Now)) return false;
+			if (!bForce && Active(Now)) return false;
 			X = X_; Y = Y_; Until = Now + Seconds;
 			return true;
 		}
@@ -306,9 +306,10 @@ namespace BotRules
 
 	inline double WrappedDegrees(double A)
 	{
-		while (A > 180.0) A -= 360.0;
-		while (A < -180.0) A += 360.0;
-		return A;
+		if (!std::isfinite(A)) return 0.0;
+		A = std::fmod(A + 180.0, 360.0);
+		if (A < 0.0) A += 360.0;
+		return A - 180.0;
 	}
 
 	// ---- 14. aim alignment (Syndicate BotTactics::AimAligned) ----
@@ -344,24 +345,36 @@ namespace BotRules
 	struct FireBurst
 	{
 		double BurstEnd = 0.0, NextBurst = 0.0;
+		bool bHeld = false;
 
 		bool Update(double Now, bool Held, double OnMin, double OnMax, double OffMin, double OffMax,
 			double& Random01)
 		{
-			if (Held && Now > BurstEnd)
+			if (Held && Now >= BurstEnd)
 			{
 				BurstEnd = 0.0;
 				NextBurst = Now + OffMin + (OffMax - OffMin) * Random01;
+				bHeld = false;
 				return false; // release
 			}
 
 			if (!Held && Now >= NextBurst)
 			{
 				BurstEnd = Now + OnMin + (OnMax - OnMin) * Random01;
+				bHeld = true;
 				return true; // press
 			}
 
+			bHeld = Held;
 			return Held;
+		}
+
+		// Stateful helper so callers do not have to pass (BurstEnd > Now), which made
+		// (Held && Now >= BurstEnd) unreachable and skipped every off-burst pause.
+		bool Step(double Now, double OnMin, double OnMax, double OffMin, double OffMax,
+			double& Random01)
+		{
+			return Update(Now, bHeld, OnMin, OnMax, OffMin, OffMax, Random01);
 		}
 	};
 
@@ -370,14 +383,15 @@ namespace BotRules
 	{
 		double X = 0.0, Y = 0.0, Z = 0.0, NextAt = 0.0;
 
-		void Roll(double Now, double Skill, double Random01, double Random02, double Random03)
+		void Roll(double Now, double Skill, double Random01, double Random02, double Random03, double Random04 = -1.0)
 		{
 			if (Now < NextAt) return;
-			// held 0.8-1.6 s (was 0.45-0.9): re-rolling twice a second kept the bot's facing moving all the time (iter19a: median turn 22 deg/s in a fight against 10 for the
-			// players in the user's replays); a hand holds its small error and drifts.
-			NextAt = Now + 0.8 + 0.8 * Random01;
-			// Higher skill = smaller error (the old formula grew the error with skill).
-			const double Scale = 0.15 + (100.0 - Skill) / 200.0;
+			// held 0.8-1.6 s (was 0.45-0.9): use an independent random value for hold duration so
+			// rightward errors (Random01 -> 1) are not held twice as long as leftward errors.
+			const double HoldRoll = Random04 >= 0.0 ? Random04 : Random03;
+			NextAt = Now + 0.8 + 0.8 * HoldRoll;
+			const double ClampedSkill = (std::max)(0.0, (std::min)(100.0, Skill));
+			const double Scale = 0.15 + (100.0 - ClampedSkill) / 200.0;
 			X = (Random01 * 2.0 - 1.0) * 14.0 * Scale;
 			Y = (Random02 * 2.0 - 1.0) * 14.0 * Scale;
 			Z = 32.0 + 26.0 * Random03;
@@ -389,7 +403,7 @@ namespace BotRules
 	inline double AimSpread(double Skill) { return (std::fmax)(2.8, 11.5 * std::exp(-Skill / 50.0)); }
 
 	// On top of that, for a target crossing the view at DegPerSec: nobody follows a strafing player exactly.
-	inline double TrackingSpread(double DegPerSec, double Skill) { return (std::fmin)(8.0, DegPerSec * (0.13 - 0.0004 * Skill)); }
+	inline double TrackingSpread(double DegPerSec, double Skill) { return (std::fmin)(8.0, std::fabs(DegPerSec) * (0.13 - 0.0004 * Skill)); }
 
 	inline double CombinedSpread(double A, double B) { return std::sqrt(A * A + B * B); }
 
@@ -495,10 +509,11 @@ namespace BotRules
 
 		void Add(double Now, double Damage, double HealthAndShield)
 		{
+			if (Damage <= 0.0) return;
 			if (Now - At > 4.0) Hits = 0;
 			++Hits;
 			At = Now;
-			if (Hits >= 2 || (Damage > 0.0 && HealthAndShield - Damage <= 65.0))
+			if (Hits >= 2 || HealthAndShield - Damage <= 65.0)
 				Until = Now + 10.0;
 		}
 
@@ -581,19 +596,213 @@ namespace BotRules
 	// These are map coordinates, not game code addresses.
 	struct PopAnchor { double X, Y, Tier; const char* Name; };
 
-	// Fixed Chapter 1 addresses of the headline towns. Sublevels stream in lazily, so the drop
-	// code needs these even before ScanContainers has seen a single chest in Retail Row.
+	// The headline towns' centres, for weighting the map's sublevels (PoiPopTier). Read off the game's own map image (see Places below).
 	inline const PopAnchor* PopAnchors(int& Count)
 	{
 		static const PopAnchor Anchors[] = {
-			{  31000.0,   3000.0, 3.2, "TiltedTowers" },
-			{  66000.0, -42000.0, 2.8, "LootLake" },
-			{  48000.0,  -3500.0, 2.8, "DustyDepot" },
-			{  34000.0, -56000.0, 2.8, "SaltySprings" },
-			{ -44000.0, -45000.0, 2.4, "RetailRow" }
+			{ 33900.0, -59000.0, 3.2, "TiltedTowers" },
+			{ 63800.0, -43500.0, 2.8, "LootLake" },
+			{ 34700.0,  -1800.0, 2.8, "DustyDivot" },
+			{  3000.0,  -8600.0, 2.8, "SaltySprings" },
+			{ 24500.0,  37000.0, 2.4, "RetailRow" }
 		};
 		Count = (int)(sizeof(Anchors) / sizeof(Anchors[0]));
 		return Anchors;
+	}
+
+	// ---- which chests share a building ----
+	// Chests within about a house's width and two storeys of each other count as one building. Returns a key per point, the same for all points
+	// of a building and unchanged by the order the points come in.
+	struct SpotXYZ { float X, Y, Z; };
+
+	inline std::vector<long long> GroupBuildings(const std::vector<SpotXYZ>& Points)
+	{
+		std::vector<int> Order(Points.size());
+
+		for (int i = 0; i < (int)Order.size(); ++i)
+			Order[i] = i;
+
+		std::sort(Order.begin(), Order.end(), [&](int A, int B) { return Points[A].X != Points[B].X ? Points[A].X < Points[B].X : Points[A].Y < Points[B].Y; });
+
+		struct Group { double X, Y, Z; int Count; long long Key; };
+		std::vector<Group> Groups;
+		std::vector<long long> Keys(Points.size(), 0);
+
+		for (int i : Order)
+		{
+			const SpotXYZ& P = Points[i];
+			Group* Home = nullptr;
+
+			// sorted by x: only recent groups can still be near enough
+			for (auto It = Groups.rbegin(); It != Groups.rend() && !Home; ++It)
+			{
+				const double Dx = P.X - It->X, Dy = P.Y - It->Y;
+
+				if (Dx * Dx + Dy * Dy <= 1300.0 * 1300.0 && std::fabs(P.Z - It->Z) <= 1500.0)
+					Home = &*It;
+			}
+
+			if (!Home)
+			{
+				const long long Key = (long long)std::floor(P.X / 100.0) * 1000003LL + (long long)std::floor(P.Y / 100.0) * 31LL + (long long)std::floor(P.Z / 300.0);
+				Groups.push_back({ P.X, P.Y, P.Z, 1, Key });
+				Keys[i] = Key;
+				continue;
+			}
+
+			++Home->Count;
+			Home->X += (P.X - Home->X) / Home->Count;
+			Home->Y += (P.Y - Home->Y) / Home->Count;
+			Home->Z += (P.Z - Home->Z) / Home->Count;
+			Keys[i] = Home->Key;
+		}
+
+		return Keys;
+	}
+
+	// Somebody else is already in that building: most bots take another one, about one in four goes in all the same. The same bot gives the same
+	// answer for the same building.
+	inline bool JoinsTakenBuilding(unsigned long long Bot, long long Building)
+	{
+		unsigned long long H = Bot * 0x9E3779B97F4A7C15ULL ^ (unsigned long long)Building * 0xC2B2AE3D27D4EB4FULL;
+		H ^= H >> 29;
+		H *= 0xBF58476D1CE4E5B9ULL;
+		H ^= H >> 32;
+		return H % 100 < 25;
+	}
+
+	// ---- fighting to the loadout ----
+	// What a player carries decides how they fight. Spray = an SMG or pistol; Rifle = an assault rifle.
+	struct Loadout { bool Shotgun = false, Rifle = false, Spray = false, Sniper = false; };
+
+	// The distance to fight at, in units. HeldRange is the held gun's reach; Total is health + shield.
+	inline double PreferredRange(const Loadout& L, bool bHeldShotgun, bool bHeldSniper, double HeldRange, bool bPushing, double Total)
+	{
+		const bool bCloseGun = L.Shotgun || L.Spray;
+
+		if (bHeldShotgun)
+			return bPushing ? 250.0 : (Total < 60.0 && L.Rifle ? 900.0 : 500.0);
+
+		double Range = bHeldSniper ? 1500.0 : std::fmin(1000.0, HeldRange * 0.4);
+
+		if (L.Sniper && !L.Rifle && !bCloseGun)
+			Range = 2500.0; // only a sniper: stay well away
+		else if (!bCloseGun)
+			Range = std::fmax(Range, 1400.0); // nothing for up close: do not let them get there
+		else if (L.Spray && !L.Rifle && !L.Sniper && !bHeldSniper)
+			Range *= 0.7; // shotgun or SMG and no rifle: it has to be close to count
+
+		if (Total < 60.0)
+			Range += 500.0; // badly hurt: give ground
+
+		return Range;
+	}
+
+	// How much of its usual appetite for pushing (ramping at the enemy) a bot has with what it carries.
+	inline double PushFactor(const Loadout& L, double Total, int Mats)
+	{
+		double Factor = L.Shotgun ? 1.2 : (L.Spray ? 0.8 : 0.2); // a push ends up close: without a gun for that there is little point
+
+		if (Total < 80.0)
+			Factor *= 0.4;
+
+		if (Mats < 60)
+			Factor *= 0.6;
+		else if (Mats >= 250)
+			Factor *= 1.15;
+
+		return Factor;
+	}
+
+	// ---- where the lobby drops ----
+	// The named places of the 7.30 map. The server cannot ask the game (the POI volumes' positions are not in the cooked files), so these come
+	// from the game's map image (Athena/HUD/MiniMap/MiniMapAthena), fitted to world coordinates with places seen in bot logs (good to ~2000u).
+	// Tier 1 is Tilted, tier 2 the other popular towns, tier 3 the rest.
+	struct Place { const char* Name; float X, Y, Radius; int Tier; };
+
+	inline const Place* Places(int& Count)
+	{
+		static const Place List[] = {
+			{ "Tilted Towers",  33900.0f, -59000.0f, 7000.0f, 1 },
+			{ "Pleasant Park",  86300.0f, -82000.0f, 7000.0f, 2 },
+			{ "Retail Row",     24500.0f,  37000.0f, 7000.0f, 2 },
+			{ "Salty Springs",   3000.0f,  -8600.0f, 6500.0f, 2 },
+			{ "Dusty Divot",    34700.0f,  -1800.0f, 7000.0f, 2 },
+			{ "Loot Lake",      63800.0f, -43500.0f, 8000.0f, 2 },
+			{ "Paradise Palms", -28100.0f, 56000.0f, 7000.0f, 2 },
+			{ "Lazy Links",    102500.0f, -17000.0f, 7000.0f, 3 },
+			{ "Fatal Fields",  -34200.0f,   3500.0f, 7000.0f, 3 },
+			{ "Shifty Shafts",    500.0f, -60800.0f, 6000.0f, 3 },
+			{ "Lonely Lodge",   30900.0f,  88900.0f, 6000.0f, 3 },
+			{ "Happy Hamlet",   28400.0f, -119900.0f, 6500.0f, 3 },
+			{ "Polar Peak",    -29100.0f, -62300.0f, 6000.0f, 3 },
+			{ "Frosty Flights", -28100.0f, -125600.0f, 7000.0f, 3 },
+			{ "Lucky Landing", -72900.0f,  -9100.0f, 6500.0f, 3 },
+			{ "Tomato Temple",  79700.0f,  12900.0f, 6500.0f, 3 },
+			{ "Snobby Shores",  44300.0f, -132200.0f, 6500.0f, 3 },
+			{ "Haunted Hills", 107600.0f, -103500.0f, 6000.0f, 3 },
+			{ "Junk Junction", 130400.0f, -104300.0f, 6000.0f, 3 },
+			{ "Wailing Woods",  86100.0f,  59200.0f, 8000.0f, 3 },
+			{ "The Block",     110600.0f,  36200.0f, 6000.0f, 3 },
+			{ "Greasy Grove",    5600.0f, -91900.0f, 6000.0f, 3 },
+		};
+		Count = (int)(sizeof(List) / sizeof(List[0]));
+		return List;
+	}
+
+	// Each place's share of the lobby, with one more entry at the end for "somewhere else". With 99 bots: Tilted 18-28 (TiltedRoll 0..1), the
+	// popular towns about 7 each, the other named places about 2. OffRoute = each place's distance from the bus line (empty: not known);
+	// Tilted keeps its share wherever the bus goes, a far-off town loses some of its own to the rest.
+	inline std::vector<double> PlaceShares(double TiltedRoll, const std::vector<double>& OffRoute)
+	{
+		int Count = 0;
+		const Place* List = Places(Count);
+		std::vector<double> Shares(Count + 1, 0.0);
+		double Others = 0.0;
+		const double Tilted = 0.18 + 0.10 * std::fmin(1.0, (std::max)(0.0, TiltedRoll));
+
+		for (int i = 0; i < Count; ++i)
+		{
+			if (List[i].Tier == 1)
+				continue;
+
+			Shares[i] = (List[i].Tier == 2 ? 0.07 : 0.022) * (i < (int)OffRoute.size() && OffRoute[i] > 70000.0 ? 0.6 : 1.0);
+			Others += Shares[i];
+		}
+
+		Shares[Count] = 0.02;
+		Others += Shares[Count];
+
+		for (int i = 0; i <= Count; ++i)
+			Shares[i] = i < Count && List[i].Tier == 1 ? Tilted : Shares[i] * (1.0 - Tilted) / Others;
+
+		return Shares;
+	}
+
+	// The place furthest below its share takes the next bot, so the counts come out right for any lobby size; Jitter01 only breaks ties.
+	template <typename Random>
+	inline int PickPlace(const std::vector<double>& Shares, std::vector<int>& Counts, Random&& Jitter01)
+	{
+		Counts.resize(Shares.size(), 0);
+		int Total = 1, Best = 0;
+		double BestNeed = -1e9;
+
+		for (int Have : Counts)
+			Total += Have;
+
+		for (int i = 0; i < (int)Shares.size(); ++i)
+		{
+			const double Need = Shares[i] * Total - Counts[i] + 0.02 * Jitter01();
+
+			if (Need > BestNeed)
+			{
+				BestNeed = Need;
+				Best = i;
+			}
+		}
+
+		++Counts[Best];
+		return Best;
 	}
 
 	inline double PoiPopTier(const std::string& Name, int ChestCount, double X = 0.0, double Y = 0.0)
@@ -679,16 +888,16 @@ namespace BotRules
 	// tuning harness (tests/bot_sight_tune.cpp) share one implementation. The defaults are the values the brain ships with.
 	struct SightTuning
 	{
-		double FullDeg = 150.0;        // normal view: full strength this far off facing
-		double BehindDeg = 180.0;      // the view fades from full at FullDeg to BehindFloor at this angle
-		double BehindFloor = 0.55;     // strength directly behind (normal view)
-		double AlertFloorBehind = 0.6; // strength directly behind when alert (the alert view fades to this at 180)
+		double FullDeg = 110.0;        // normal view: full strength this far off facing
+		double BehindDeg = 170.0;      // the view fades from full at FullDeg to BehindFloor at this angle
+		double BehindFloor = 0.25;     // strength directly behind (normal view)
+		double AlertFloorBehind = 0.45; // strength directly behind when alert (the alert view fades to this at 180)
 		double NearRange = 900.0;      // inside this: at least NearFloor
 		double NearFloor = 0.35;
 		double CloseRange = 350.0;     // inside this: at least CloseFloor
 		double CloseFloor = 0.6;
 		double PeriRange = 2500.0;     // peripheral: anybody inside this is seen at least at PeriFloor, even behind
-		double PeriFloor = 0.5;
+		double PeriFloor = 0.25;
 		double CloseSeenFloor = 0.9;   // inside CloseRange and in plain sight of the eyes: noticed whichever way it faces
 	};
 
@@ -697,11 +906,12 @@ namespace BotRules
 	inline double ViewField(double AbsOffDeg, bool bAlert, double Distance, bool bCloseSeen, const SightTuning& T = SightTuning{})
 	{
 		double Field;
+		const double Span = (std::max)(1.0, T.BehindDeg - T.FullDeg);
 
 		if (bAlert)
-			Field = AbsOffDeg <= T.FullDeg ? 1.0 : 1.0 - (1.0 - T.AlertFloorBehind) * (AbsOffDeg - T.FullDeg) / (T.BehindDeg - T.FullDeg);
+			Field = AbsOffDeg <= T.FullDeg ? 1.0 : (AbsOffDeg <= T.BehindDeg ? 1.0 - (1.0 - T.AlertFloorBehind) * (AbsOffDeg - T.FullDeg) / Span : T.AlertFloorBehind);
 		else
-			Field = AbsOffDeg <= T.FullDeg ? 1.0 : (AbsOffDeg <= T.BehindDeg ? 1.0 - (1.0 - T.BehindFloor) * (AbsOffDeg - T.FullDeg) / (T.BehindDeg - T.FullDeg) : T.BehindFloor);
+			Field = AbsOffDeg <= T.FullDeg ? 1.0 : (AbsOffDeg <= T.BehindDeg ? 1.0 - (1.0 - T.BehindFloor) * (AbsOffDeg - T.FullDeg) / Span : T.BehindFloor);
 
 		if (Distance < T.CloseRange)
 			Field = (std::max)(Field, T.CloseFloor);
@@ -736,5 +946,88 @@ namespace BotRules
 
 		const double Needed = 1.0 / Rate;
 		return Needed <= MaxSeconds ? Needed : MaxSeconds;
+	}
+
+	// ---- 30. pickaxe duel spacing, reading, baiting & punishing ----
+	// Real Fortnite pickaxe fights are spacing/timing games ("In -> Strike -> Out"):
+	//   - Dodge/back-pedal when the opponent just started swinging (0..0.22s) or while our own swing is on cooldown.
+	//   - Punish during the opponent's recovery window (0.20..0.58s after their swing).
+	//   - Bait at outer max-reach (~0.92 * MeleeRange) when skilled and neither player has swung yet.
+	//   - Circle-strafe tightly instead of standing still or running ruler-straight.
+	struct PickaxeMove
+	{
+		double Forward = 1.0; // +1 advance toward enemy, -1 back-pedal away
+		double Strafe = 0.0;  // +1/-1 sideways circle-strafe along Side
+		bool bSwing = false;  // commit a pickaxe swing this tick
+		bool bJump = false;   // evasive / jump-swing hop
+	};
+
+	inline PickaxeMove PickaxeDuelStep(double Distance, double MeleeRange, double Skill,
+		bool bSwingReady, double SinceEnemySwing, bool bBaitPullBack, double Side)
+	{
+		PickaxeMove M{};
+		const double S = Side >= 0.0 ? 1.0 : -1.0;
+		const double Skill01 = (std::max)(0.0, (std::min)(1.0, Skill / 100.0));
+
+		// Far out: close in diagonally (harder to pre-swing than a straight line).
+		if (Distance > MeleeRange + 150.0)
+		{
+			M.Forward = 1.0;
+			M.Strafe = 0.35 * S;
+			return M;
+		}
+
+		const bool bEnemySwingingNow = SinceEnemySwing >= 0.0 && SinceEnemySwing < 0.22;
+		const bool bEnemyRecovering = SinceEnemySwing >= 0.20 && SinceEnemySwing <= 0.58;
+
+		// 1. Read the opponent's swing: dodge back + circle-strafe so their hit whiffs.
+		if (bEnemySwingingNow && Distance < MeleeRange + 70.0 && Skill01 >= 0.25)
+		{
+			M.Forward = -0.95;
+			M.Strafe = 0.75 * S;
+			M.bJump = (Distance < MeleeRange * 0.85 && Skill01 >= 0.55);
+			M.bSwing = false;
+			return M;
+		}
+
+		// 2. Punish their recovery window: step into max-reach and strike cleanly.
+		if (bEnemyRecovering && bSwingReady)
+		{
+			M.Forward = Distance > MeleeRange * 0.78 ? 1.0 : 0.15;
+			M.Strafe = 0.55 * S;
+			M.bSwing = Distance <= MeleeRange * 0.98;
+			return M;
+		}
+
+		// 3. Our own swing is on cooldown: hit-and-run back-pedal + circle-strafe out to ~1.15x range
+		// so the opponent's counter-swing whiffs instead of trading hits face-to-face.
+		if (!bSwingReady)
+		{
+			M.Forward = Distance < MeleeRange * 1.15 ? -0.85 : 0.1;
+			M.Strafe = 0.85 * S;
+			return M;
+		}
+
+		// 4. Bait / stutter-step at outer max-reach (skilled bots pull back briefly to draw a whiff).
+		if (bBaitPullBack && Skill01 >= 0.35 && Distance >= MeleeRange * 0.75 && Distance <= MeleeRange + 90.0)
+		{
+			M.Forward = -0.75;
+			M.Strafe = 0.8 * S;
+			M.bSwing = false;
+			return M;
+		}
+
+		// 5. Swing ready & in duel zone: circle-strafe into outer max-reach and strike.
+		if (Distance <= MeleeRange * 0.96)
+		{
+			M.Forward = Distance < MeleeRange * 0.65 ? -0.45 : 0.2;
+			M.Strafe = 0.9 * S;
+			M.bSwing = true;
+			return M;
+		}
+
+		M.Forward = 0.9;
+		M.Strafe = 0.55 * S;
+		return M;
 	}
 }

@@ -176,6 +176,8 @@ int main()
 		Check(!AimAligned(0, 10, 0, 2, 8), "yaw off by 10 is not aligned");
 		Check(!AimAligned(0, 3, 0, 2, 20), "body off by 20 is not aligned");
 		Check(AimAligned(179, -179, 0, 0, -179), "yaw wrap is handled");
+		Check(WrappedDegrees(std::numeric_limits<double>::infinity()) == 0.0, "non-finite wrap does not hang");
+		Check(TrackingSpread(-40.0, 50.0) > 0.0, "negative angular speed still adds positive tracking spread");
 	}
 
 	// 15. incoming shot tube
@@ -199,6 +201,14 @@ int main()
 		Check(B.Update(0, false, 0.5, 1.5, 0.2, 0.4, R), "a burst starts when due");
 		Check(B.Update(0.1, true, 0.5, 1.5, 0.2, 0.4, R), "held stays held");
 		Check(!B.Update(1.5, true, 0.5, 1.5, 0.2, 0.4, R), "burst releases after its window");
+
+		// Stateful Step() must enforce the off-burst cooldown instead of restarting on the same tick.
+		FireBurst S;
+		Check(S.Step(0.0, 0.6, 0.9, 0.2, 0.4, R), "step starts burst (0.75s)");
+		Check(S.Step(0.5, 0.6, 0.9, 0.2, 0.4, R), "step holds during burst");
+		Check(!S.Step(0.8, 0.6, 0.9, 0.2, 0.4, R), "step releases once burst ends");
+		Check(!S.Step(0.95, 0.6, 0.9, 0.2, 0.4, R), "step stays off during cooldown (0.3s)");
+		Check(S.Step(1.15, 0.6, 0.9, 0.2, 0.4, R), "step starts next burst after cooldown");
 	}
 
 	// 18. aim error
@@ -286,18 +296,18 @@ int main()
 
 	// 26. POI population density: the headline towns outrank every other sublevel
 	{
-		const double Tilted = PoiPopWeight("Lab_001_e4693692", 12, 33437, -689);
-		const double Lake = PoiPopWeight("Lake_003c_a4e9cb20", 5, 66302, -42365);
-		const double Dusty = PoiPopWeight("Diner_001", 7, 47933, -3520);
-		const double Salty = PoiPopWeight("City_001", 4, 33447, -56480);
-		const double Retail = PoiPopWeight("GenericPlot_DCE_001", 32, -44067, -45397);
+		const double Tilted = PoiPopWeight("Lab_001_e4693692", 12, 33900, -59000);
+		const double Lake = PoiPopWeight("Lake_003c_a4e9cb20", 5, 63800, -43500);
+		const double Dusty = PoiPopWeight("Diner_001", 7, 34700, -1800);
+		const double Salty = PoiPopWeight("City_001", 4, 3000, -8600);
+		const double Retail = PoiPopWeight("GenericPlot_DCE_001", 32, 24500, 37000);
 		const double Road = PoiPopWeight("Road", 10, 120000, 100000);
 
-		const double TiltedTier = PoiPopTier("Lab_001_e4693692", 12, 33437, -689);
-		const double LakeTier = PoiPopTier("Lake_003c_a4e9cb20", 5, 66302, -42365);
-		const double DustyTier = PoiPopTier("Diner_001", 7, 47933, -3520);
-		const double SaltyTier = PoiPopTier("City_001", 4, 33447, -56480);
-		const double RetailTier = PoiPopTier("GenericPlot_DCE_001", 32, -44067, -45397);
+		const double TiltedTier = PoiPopTier("Lab_001_e4693692", 12, 33900, -59000);
+		const double LakeTier = PoiPopTier("Lake_003c_a4e9cb20", 5, 63800, -43500);
+		const double DustyTier = PoiPopTier("Diner_001", 7, 34700, -1800);
+		const double SaltyTier = PoiPopTier("City_001", 4, 3000, -8600);
+		const double RetailTier = PoiPopTier("GenericPlot_DCE_001", 32, 24500, 37000);
 
 		Check(TiltedTier > LakeTier && TiltedTier > DustyTier && TiltedTier > SaltyTier, "Tilted is the most populated POI");
 		Check(LakeTier > RetailTier && DustyTier > RetailTier && SaltyTier > RetailTier, "the headline towns outrank Retail Row");
@@ -378,8 +388,8 @@ int main()
 
 		Check(ViewField(0, false, 2000, false, T) == 1.0, "sight: dead ahead is full strength");
 		Check(ViewField(100, false, 2000, false, T) == 1.0, "sight: 100 degrees off is still full (normal view)");
-		Check(std::fabs(ViewField(180, false, 2000, false, T) - 0.55) < 1e-9, "sight: directly behind, far away, normal view, is the 0.55 floor");
-		Check(std::fabs(ViewField(180, true, 2000, false, T) - 0.6) < 1e-9, "sight: directly behind, far away, alert view, is 0.6");
+		Check(std::fabs(ViewField(180, false, 2000, false, T) - 0.25) < 1e-9, "sight: directly behind, far away, normal view, is the 0.25 floor");
+		Check(std::fabs(ViewField(180, true, 2000, false, T) - 0.45) < 1e-9, "sight: directly behind, far away, alert view, is 0.45");
 
 		// monotone: turning further away never sees better
 		bool Monotone = true;
@@ -390,7 +400,7 @@ int main()
 		// the close floors: somebody a body-length behind is seen at least at 0.6, and at 0.9 when in plain sight of the eyes
 		Check(ViewField(180, false, 300, false, T) >= 0.6 - 1e-12, "sight: 3 m directly behind is at least 0.6");
 		Check(ViewField(180, false, 300, true, T) >= 0.9 - 1e-12, "sight: 3 m behind and visible to the eyes is at least 0.9");
-		Check(ViewField(180, false, 1200, false, T) >= 0.55 - 1e-12 && ViewField(180, false, 1200, false, T) < 0.6, "sight: 12 m directly behind is only the behind/peripheral floor");
+		Check(ViewField(180, false, 1200, false, T) >= 0.25 - 1e-12 && ViewField(180, false, 1200, false, T) < 0.3, "sight: 12 m directly behind is only the behind/peripheral floor");
 
 		// no sight at all, no notice
 		Check(SecondsToNotice(300, 0, false, 0.0, 1.0, 1.0, false, T) >= 30.0, "sight: a target that is never visible is never noticed");
@@ -404,6 +414,91 @@ int main()
 
 		// a sharp bot (alertness 1.9) in alert, 5 m away, dead ahead, is noticed well inside a second
 		Check(SecondsToNotice(500, 0, true, 1.0, 1.0, 1.9, false, T) < 1.0, "sight: a sharp alert bot notices 5 m ahead within a second");
+	}
+
+	// 30. pickaxe duel spacing, reading, baiting & punishing
+	{
+		const double R = 296.0;
+		const auto Dodge = PickaxeDuelStep(230.0, R, 70.0, true, 0.08, false, 1.0);
+		Check(Dodge.Forward < 0.0 && !Dodge.bSwing && Dodge.bJump, "skilled bot dodges back and hops when opponent starts swinging");
+
+		const auto Punish = PickaxeDuelStep(270.0, R, 70.0, true, 0.35, false, 1.0);
+		Check(Punish.Forward > 0.0 && Punish.bSwing, "bot steps in and punishes during opponent swing recovery");
+
+		const auto Cooldown = PickaxeDuelStep(220.0, R, 50.0, false, 2.0, false, -1.0);
+		Check(Cooldown.Forward < 0.0 && Cooldown.Strafe < 0.0 && !Cooldown.bSwing, "bot back-pedals and circle-strafes while swing is on cooldown");
+
+		const auto Bait = PickaxeDuelStep(280.0, R, 60.0, true, 2.0, true, 1.0);
+		Check(Bait.Forward < 0.0 && !Bait.bSwing, "skilled bot pulls back during bait phase to draw a whiff");
+
+		const auto Strike = PickaxeDuelStep(260.0, R, 60.0, true, 2.0, false, 1.0);
+		Check(Strike.bSwing && std::fabs(Strike.Strafe) > 0.5, "bot swings at outer reach while circle-strafing");
+	}
+
+	// 31. where the lobby drops
+	{
+		int PlaceCount = 0;
+		const Place* List = Places(PlaceCount);
+
+		for (double Roll : { 0.0, 0.5, 1.0 })
+		{
+			const auto Shares = PlaceShares(Roll, {});
+			std::vector<int> Counts;
+			unsigned Seed = 7;
+
+			for (int i = 0; i < 99; ++i)
+				PickPlace(Shares, Counts, [&]() { Seed = Seed * 1103515245u + 12345u; return (Seed >> 16 & 0x7fff) / 32768.0; });
+
+			int Least2 = 99, Most3 = 0, Total = 0;
+
+			for (int i = 0; i < (int)Counts.size(); ++i)
+				Total += Counts[i];
+
+			for (int i = 0; i < PlaceCount; ++i)
+			{
+				if (List[i].Tier == 2) Least2 = (std::min)(Least2, Counts[i]);
+				if (List[i].Tier == 3) Most3 = (std::max)(Most3, Counts[i]);
+			}
+
+			std::printf("drop: Tilted %d, popular towns at least %d, other places at most %d, elsewhere %d\n", Counts[0], Least2, Most3, Counts[PlaceCount]);
+			Check(Total == 99 && Counts[0] >= 17 && Counts[0] <= 30, "Tilted gets 17-30 of 99");
+			Check(Least2 > Most3, "every popular town gets more than any other place");
+			Check(Least2 >= 6 && Most3 <= 4, "popular towns about 7, the rest a few");
+		}
+	}
+
+	// 32. chests grouped into buildings, and who goes into a taken one
+	{
+		const std::vector<SpotXYZ> Points = { { 0, 0, 0 }, { 500, 300, 400 }, { 4000, 0, 0 }, { 4300, -200, 0 }, { 200, -100, 3000 } };
+		const auto Keys = GroupBuildings(Points);
+		Check(Keys[0] == Keys[1], "building: chests a floor apart in one house share it");
+		Check(Keys[2] == Keys[3] && Keys[2] != Keys[0], "building: the house 40 m away is another");
+		Check(Keys[4] != Keys[0], "building: something 30 m straight up is not the same house");
+		const auto Reversed = GroupBuildings({ Points[4], Points[3], Points[2], Points[1], Points[0] });
+		Check(Reversed[4] == Keys[0] && Reversed[1] == Keys[3], "building: the order of the chests does not matter");
+
+		int Joins = 0;
+
+		for (int i = 0; i < 4000; ++i)
+			Joins += JoinsTakenBuilding(0x10000ull + i * 64, Keys[0]) ? 1 : 0;
+
+		std::printf("building: %d of 4000 bots join one that is taken\n", Joins);
+		Check(Joins > 700 && Joins < 1300, "building: about a quarter join");
+	}
+
+	// 33. fighting to the loadout
+	{
+		const Loadout Full{ true, true, false, false }, NoClose{ false, true, false, false }, SniperOnly{ false, false, false, true },
+			CloseOnly{ true, false, true, false };
+
+		Check(PreferredRange(NoClose, false, false, 3500, false, 200) >= 1400, "loadout: a rifle alone keeps them away");
+		Check(PreferredRange(Full, false, false, 3500, false, 200) <= 1000, "loadout: with a shotgun to fall back on the rifle comes closer");
+		Check(PreferredRange(SniperOnly, false, true, 5000, false, 200) >= 2500, "loadout: a sniper alone stays far off");
+		Check(PreferredRange(CloseOnly, false, false, 2500, false, 200) < PreferredRange(Full, false, false, 2500, false, 200), "loadout: an SMG without a rifle closes in");
+		Check(PreferredRange(Full, false, false, 3500, false, 40) > PreferredRange(Full, false, false, 3500, false, 200), "loadout: badly hurt gives ground");
+		Check(PreferredRange(Full, true, false, 1300, true, 200) < PreferredRange(Full, true, false, 1300, false, 200), "loadout: a shotgun push closes right in");
+		Check(PushFactor(Full, 200, 300) > 1.0 && PushFactor(NoClose, 200, 300) < 0.3, "loadout: push with a shotgun, not without a close gun");
+		Check(PushFactor(Full, 40, 300) < PushFactor(Full, 200, 300) && PushFactor(Full, 200, 20) < PushFactor(Full, 200, 300), "loadout: hurt or short of materials pushes less");
 	}
 
 	if (Failures == 0)

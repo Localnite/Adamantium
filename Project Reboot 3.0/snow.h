@@ -18,23 +18,18 @@
 #include "reboot.h"
 #include "GameplayStatics.h"
 #include "log.h"
+#include "RebootConfig.h"
 
 namespace Snow
 {
 	inline float ParseLevel()
 	{
-		std::wstring Line = GetCommandLineW();
+		const wchar_t* Text = RebootConfig::CommandArg(L"-snow_level=");
 
-		for (auto& Letter : Line)
-			Letter = (wchar_t)towlower(Letter);
-
-		const std::wstring Flag = L"-snow_level=";
-		const size_t At = Line.find(Flag);
-
-		if (At == std::wstring::npos)
+		if (!Text)
 			return -1.0f;
 
-		const float Value = (float)_wtof(Line.c_str() + At + Flag.size());
+		const float Value = (float)_wtof(Text);
 		return Value < 0.0f ? 0.0f : (Value > 1.0f ? 1.0f : Value);
 	}
 
