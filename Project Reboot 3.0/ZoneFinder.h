@@ -13,7 +13,10 @@
 // ActorComponent.bCanEverAffectNavigation and the bit before it).
 namespace ZoneFinder
 {
-	bool Is730(); // the build these signatures and constants were made from (Engine_Version 422-424; Fortnite_Version reads as the CL here)
+
+	// The value of a member of a reflected enum (member names read "EnumName::Member"; compared exactly), so the numbers come from the build and not from a comment. -1 if the
+	// enum or the member is not found.
+	int64_t EnumValue(const char* EnumPath, const char* Member);
 
 	// ---- matchmaking / lobby beacons (ZoneMatchmaking.cpp)
 	uint64_t DoesSessionMatch();             // AOnlineBeaconHost session check (party/qos beacons)

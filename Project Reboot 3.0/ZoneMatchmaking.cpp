@@ -59,7 +59,8 @@ namespace Zone
 	namespace
 	{
 		// the beacon functions below are found by signature (ZoneFinder.h)
-		constexpr int ReservationAccepted = 8;
+		// EPartyReservationResult::ReservationAccepted, from the build's own enum
+		int ReservationAccepted() { static const int Value = (int)ZoneFinder::EnumValue("/Script/OnlineSubsystemUtils.EPartyReservationResult", "ReservationAccepted"); return Value; }
 		// ALobbyBeaconHost::DoesSessionMatch (shared with AQosBeaconHost on Xbox 0x21fb0ec): the first call ALobbyBeaconHost::ProcessLogin
 		// (exe+0x40d150, string "ProcessLogin %s SessionId %s %s %s from (%s)") makes after its log line; it also asks the server's own session
 		constexpr uint8 EncryptionSuccess = 1; // EEncryptionResponse: Failure, Success, InvalidToken, NoKey, SessionIdMismatch (4), InvalidParams (5)
@@ -433,11 +434,11 @@ namespace Zone
 		int AddEmptyServerReservationHook(UObject* Host, void* Reservation, void* EmptyReservation)
 		{
 			const int Result = AddEmptyServerReservationOriginal(Host, Reservation, EmptyReservation);
-			LOG_INFO(LogDev, "Zone matchmaking: empty server reservation -> result {}{}", Result, Result == ReservationAccepted ? " (accepted)" : "");
+			LOG_INFO(LogDev, "Zone matchmaking: empty server reservation -> result {}{}", Result, Result == ReservationAccepted() ? " (accepted)" : "");
 
 			// a real server sends "allowed to proceed" once the requested mission is loaded; the Zone is up already, so right after the
 			// reservation result has gone out (the next frames: the result RPC must reach the client first)
-			if (Result == ReservationAccepted && !gClosed)
+			if (ReservationAccepted() >= 0 && Result == ReservationAccepted() && !gClosed)
 			{
 				gProceedPending = true;
 				gProceedAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);

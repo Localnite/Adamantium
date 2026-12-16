@@ -730,7 +730,9 @@ namespace Zone
 		// 20:12 live run showed this call reaching that hook with status 2. Keep the two in step.
 		auto StopObjective = (void (*)(UObject*, uint8_t, void*, void*))ZoneFinder::VirtualAt(Obj->VFTable, ZoneFinder::ObjectiveStopSlot());
 		if (!StopObjective) { LOG_WARN(LogDev, "Zone: no StopObjective slot"); return; }
-		StopObjective(Obj, 2 /* EFortObjectiveStatus::Succeeded */, nullptr, nullptr);
+		static const int Succeeded = (int)ZoneFinder::EnumValue("/Script/FortniteGame.EFortObjectiveStatus", "Succeeded");
+		if (Succeeded < 0) { LOG_WARN(LogDev, "Zone: EFortObjectiveStatus::Succeeded is unknown, the objective is not completed"); return; }
+		StopObjective(Obj, (uint8_t)Succeeded, nullptr, nullptr);
 	}
 
 	// ---- mission encounter set-up ----
@@ -757,7 +759,7 @@ namespace Zone
 			return;
 		}
 
-		const bool b730 = Engine_Version >= 422 && Engine_Version <= 424;
+		const bool b730 = Fortnite_Version >= 7.3;
 
 		// the mission's FortMissionInfo (the reflected MissionInfo property)
 		const int InfoPointerOffset = Mission->GetOffset("MissionInfo", false);
@@ -866,7 +868,7 @@ namespace Zone
 
 	void SyncDirectorDefaults(UObject* Director)
 	{
-		if (!Director || Fortnite_Version < 7.3 || Fortnite_Version >= 7.31)
+		if (!Director || Fortnite_Version < 7.3)
 			return;
 
 		const bool bBlueprint = Director->ClassPrivate && Director->ClassPrivate->GetName().starts_with("AIDirector_Fortnite");
@@ -1093,7 +1095,7 @@ namespace Zone
 
 	void InstallAIControllerPossess()
 	{
-		if (Fortnite_Version < 7.3 || Fortnite_Version >= 7.31)
+		if (Fortnite_Version < 7.3)
 			return;
 
 		static bool bDone = false;
@@ -1922,7 +1924,7 @@ namespace Zone
 
 	void NavigationTick()
 	{
-		if (!Globals::bZoneMode || gNavDone || !GetWorld() || Fortnite_Version < 7.3 || Fortnite_Version >= 7.31)
+		if (!Globals::bZoneMode || gNavDone || !GetWorld() || Fortnite_Version < 7.3)
 			return;
 
 		static auto LastTry = std::chrono::steady_clock::now();

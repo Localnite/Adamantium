@@ -17,12 +17,6 @@ namespace ZoneFinder
 		// a function or instruction found by its signature, plus an optional byte offset into the pattern
 		uint64_t Find(const char* Name, const char* Signature, int Offset = 0)
 		{
-			if (!Is730())
-			{
-				LOG_WARN(LogDev, "ZoneFinder: {} skipped, its signature is for 7.30 (Engine_Version {})", Name, Engine_Version);
-				return 0;
-			}
-
 			auto Address = Memcury::Scanner::FindPattern(Signature, false).Get();
 			if (!Address)
 			{
@@ -53,8 +47,6 @@ namespace ZoneFinder
 			return Value;
 		}
 	}
-
-	bool Is730() { return Engine_Version >= 422 && Engine_Version <= 424; }
 
 	// ---- matchmaking / lobby beacons
 	uint64_t DoesSessionMatch() { static auto A = Find("DoesSessionMatch", "48 89 5C 24 10 55 56 57 48 83 EC 40 33 ED 48 8B F2"); return A; }
@@ -127,7 +119,7 @@ namespace ZoneFinder
 			int Found = 0;
 			for (int i = 0; i < N; ++i)
 			{
-				Out[i] = Is730() ? Memcury::Scanner::FindPattern(Patterns[i], false).Get() : 0;
+				Out[i] = Memcury::Scanner::FindPattern(Patterns[i], false).Get();
 				Found += Out[i] ? 1 : 0;
 			}
 			LOG_INFO(LogDev, "ZoneFinder: {} {} of {} call sites found", What, Found, N);
@@ -395,6 +387,32 @@ namespace ZoneFinder
 	{
 		static int A = PropertySlot(Find("FloatProperty::ImportText", "48 89 5C 24 08 48 89 74 24 18 48 89 54 24 10 57 48 83 EC 20 49 8B F0"), "UProperty::ImportText_Internal");
 		return A;
+	}
+
+	int64_t EnumValue(const char* EnumPath, const char* Member)
+	{
+		auto Enum = FindObject<UEnum>(EnumPath);
+		if (!Enum)
+		{
+			LOG_WARN(LogDev, "ZoneFinder: enum {} not found", EnumPath);
+			return -1;
+		}
+
+		auto Names = (TArray<TPair<FName, int64>>*)(__int64(Enum) + sizeof(UField) + sizeof(FString));
+		const std::string Wanted = Member, Suffixed = std::string("::") + Member;
+
+		for (int i = 0; i < Names->Num(); ++i)
+		{
+			auto& Pair = Names->At(i);
+			if (!Pair.Key().ComparisonIndex.Value) continue;
+
+			const std::string Name = Pair.Key().ToString();
+			if (Name == Wanted || (Name.size() > Suffixed.size() && Name.compare(Name.size() - Suffixed.size(), Suffixed.size(), Suffixed) == 0))
+				return Pair.Value();
+		}
+
+		LOG_WARN(LogDev, "ZoneFinder: enum {} has no member {}", EnumPath, Member);
+		return -1;
 	}
 
 	PropertyLayout FindPropertyLayout()

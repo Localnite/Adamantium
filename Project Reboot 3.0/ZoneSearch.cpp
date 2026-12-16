@@ -951,7 +951,8 @@ namespace Zone
 		// The rocket launch cinematic has already played when the mission succeeds (its announcement comes ~25 s before), so there is nothing to
 		// wait for: the results layer and its 30 s countdown only kept the player a minute from the satellite movie, which the menu plays (2026-11-07).
 		constexpr int LeaveDelaySeconds = 3;
-		constexpr uint8_t GameplayStateLeavingZone = 4; // EFortGameplayState: NormalGameplay, WaitingToStart, EndOfZone, EnteringZone, LeavingZone
+		// EFortGameplayState::LeavingZone, from the build's own enum
+		int GameplayStateLeavingZone() { static const int Value = (int)ZoneFinder::EnumValue("/Script/FortniteGame.EFortGameplayState", "LeavingZone"); return Value; }
 	}
 
 	// A real Zone server credits the players' quests on the MCP when the mission is won; the frontend's HBOnboardingFlow then sees the
@@ -1293,7 +1294,10 @@ namespace Zone
 			return;
 
 		gEndStage = EEndStage::Done;
-		SetGameplayState(GameplayStateLeavingZone);
+		if (GameplayStateLeavingZone() >= 0)
+			SetGameplayState((uint8_t)GameplayStateLeavingZone());
+		else
+			LOG_WARN(LogDev, "Zone: EFortGameplayState::LeavingZone is unknown, the player is not sent back");
 
 		static auto PlayerControllerClass = FindObject<UClass>(L"/Script/FortniteGame.FortPlayerController");
 		static auto StayFn = FindObject<UFunction>(L"/Script/FortniteGame.FortPlayerController.ClientStayWithParty");

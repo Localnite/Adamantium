@@ -928,7 +928,8 @@ static void Zone_Objective_StopObjective(UObject* Objective, uint8_t Status, voi
                 LOG_WARN(LogDev, "Zone Objective: mission has no vtable, status change not forwarded");
             }
 
-            if (Status == 2) // EFortObjectiveStatus::Succeeded
+            static const int SucceededStatus = (int)ZoneFinder::EnumValue("/Script/FortniteGame.EFortObjectiveStatus", "Succeeded");
+            if (SucceededStatus >= 0 && Status == SucceededStatus) // EFortObjectiveStatus::Succeeded
                 Zone_RaiseObjectiveSucceeded(Mission, Objective);
         }
 
@@ -973,7 +974,7 @@ static UObject* Zone_GetAIGoalManagerStub(UObject*)
 
 static void Zone_PatchAIDirectorCallers()
 {
-    if (Fortnite_Version < 7.3 || Fortnite_Version >= 8.0) return;
+    if (Fortnite_Version < 7.3) return;
 
     static bool bDone = false;
     if (bDone) return;
@@ -1282,7 +1283,7 @@ static bool Zone_ListenOnce()
     Zone::InstallAIControllerPossess();
 
     // AI crash patches for spawning AI pawns on client binary acting as dedicated server (each place found by signature, ZoneFinder.h):
-    if (Fortnite_Version >= 7.3 && Fortnite_Version < 8.0)
+    if (Fortnite_Version >= 7.3)
     {
         // 1. Patch GetPawnGoalSelectionCriteria null criteria crash (cmp rbx, rdi -> test rbx, rbx)
         uint8_t* Target1 = (uint8_t*)ZoneFinder::GoalCriteriaCompareSite();
@@ -1398,7 +1399,7 @@ static bool Zone_ListenOnce()
             }
 
             auto MissionMgr = ZoneGameState->Get<UObject*>("MissionManager");
-            if (!MissionMgr && Fortnite_Version >= 7.3 && Fortnite_Version < 8.0)
+            if (!MissionMgr && Fortnite_Version >= 7.3)
             {
                 alignas(16) uint8_t Record[0x80] = {};
                 static auto MgrClassOffset = GameMode->GetOffset("MissionManagerClass", false);
@@ -1436,7 +1437,7 @@ static bool Zone_ListenOnce()
                 Zone::SyncDirectorDefaults(Director);
                 static auto UseProtoOffset = Director->GetOffset("bUsePrototypeEnemies", false);
                 if (UseProtoOffset != -1) SetBitfield(Director->GetPtr<PlaceholderBitfield>(UseProtoOffset), 1, true);
-                if (Fortnite_Version >= 7.3 && Fortnite_Version < 8.0)
+                if (Fortnite_Version >= 7.3)
                 {
                     if (auto ActivateDirector = (void (*)(UObject*))ZoneFinder::ActivateAIDirector())
                         ActivateDirector(Director);
@@ -1516,7 +1517,7 @@ static bool Zone_ListenOnce()
         }
 
         // Drain WorldSettings->WorldReadyActors so AFortAIDirector::WorldReady, AFortMission::OnWorldReady, and AFortObjectiveBase::OnWorldReady execute!
-        if (Fortnite_Version >= 7.3 && Fortnite_Version < 8.0)
+        if (Fortnite_Version >= 7.3)
         {
             if (auto PersistentLevel = ((UObject*)GetWorld())->Get<UObject*>("PersistentLevel"))
             {
@@ -2053,7 +2054,7 @@ static void Zone_SetUpPlayer(UObject* GameMode, AActor* NewPlayer)
 
             // The Zone loading screen stays up until the server marks the player as having finished loading (bHasServerFinishedLoading, replicated; the client then answers with its
             // own flag and the player state's). The native loading tick never gets there because there is no zone data, so do what it ends with. 7.30.1: AFortPlayerController::SetHasFinishedLoading.
-            if (Fortnite_Version >= 7.3 && Fortnite_Version < 8.0)
+            if (Fortnite_Version >= 7.3)
             {
                 if (auto SetHasFinishedLoading = (void (*)(UObject*, bool))ZoneFinder::SetHasFinishedLoading())
                 {
@@ -2115,7 +2116,7 @@ static void Zone_SetUpRespawnedPawn(AActor* Controller, AActor* Pawn)
     auto AbilitySystem = AbilityPlayerState ? AbilityPlayerState->GetAbilitySystemComponent() : nullptr;
     if (AbilitySet && AbilitySystem) AbilitySet->GiveToAbilitySystem(AbilitySystem);
 
-    if (Fortnite_Version >= 7.3 && Fortnite_Version < 8.0)
+    if (Fortnite_Version >= 7.3)
     {
         if (auto SetHasFinishedLoading = (void (*)(UObject*, bool))ZoneFinder::SetHasFinishedLoading())
             SetHasFinishedLoading(Controller, true);
