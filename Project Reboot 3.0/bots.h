@@ -1410,6 +1410,7 @@ namespace Bots
 		// -BOT_NAVMESH: actually create the Athena mesh/invokers and route with it (grid stays as fallback).
 		gNavExperiment = gNavExperiment || HasFlag(L"-bot_navexperiment");
 		gNavMesh = gNavMesh || HasFlag(L"-bot_navmesh");
+		gDumpCode = HasFlag(L"-bot_dumpcode");
 		if (HasFlag(L"-bot_nomesh") || !RebootConfig::Get().Bots.bNavMesh) gNavMesh = false;
 		// -BOT_NOAINPUT: A/B switch for the native AI sense/nav inputs (noise, damage, reachable points)
 		if (HasFlag(L"-bot_noainput")) gEngineAINoise = false;
@@ -1517,9 +1518,9 @@ namespace Bots
 
 		LOG_INFO(LogBots, "AiProbe #{}: world navigationSystem={} recastNavMesh={} athenaNavMesh={} boundsVolume={} edgeNavLinks={} navLinkProxy={} buildingAutoNav={} navModifierVolume={}",
 			Pass, NavSystem && NavSystem->IsValidLowLevel() ? NavSystem->GetFullName() : std::string("null"),
-			Count(L"/Script/NavigationSystem.RecastNavMesh"), Count(L"/Script/FortniteGame.AthenaNavMesh"), Count(L"/Script/NavigationSystem.NavMeshBoundsVolume"),
+			Count(NavW(L"/Script/NavigationSystem.RecastNavMesh").c_str()), Count(L"/Script/FortniteGame.AthenaNavMesh"), Count(NavW(L"/Script/NavigationSystem.NavMeshBoundsVolume").c_str()),
 			Count(L"/Script/FortniteGame.EdgeNavLinks"), Count(L"/Script/AIModule.NavLinkProxy"), Count(L"/Script/FortniteGame.BuildingAutoNav"),
-			Count(L"/Script/NavigationSystem.NavModifierVolume"));
+			Count(NavW(L"/Script/NavigationSystem.NavModifierVolume").c_str()));
 
 		LOG_INFO(LogBots, "AiProbe #{}: aiControllers={} fortAiPawns={} deimosFiends={} rifts={} aiDirectors={}",
 			Pass, Count(L"/Script/FortniteGame.AthenaAIController"), Count(L"/Script/FortniteGame.FortAIPawn"), Count(L"/Game/Athena/Deimos/Pawns/Deimos_Fiend.Deimos_Fiend_C"),
@@ -1550,14 +1551,14 @@ namespace Bots
 		static int NavSysOffset = World->GetOffset("NavigationSystem", false);
 		UObject* NavSys = NavSysOffset != -1 ? World->Get<UObject*>(NavSysOffset) : nullptr;
 
-		static auto GetNavFn = FindObject<UFunction>(L"/Script/NavigationSystem.NavigationSystemV1.GetNavigationSystem");
-		static auto NavDefault = FindObject(L"/Script/NavigationSystem.Default__NavigationSystemV1");
+		static auto GetNavFn = FindObject<UFunction>(NavW(L"/Script/NavigationSystem.NavigationSystemV1.GetNavigationSystem").c_str());
+		static auto NavDefault = FindObject(NavW(L"/Script/NavigationSystem.Default__NavigationSystemV1").c_str());
 		UObject* Current = nullptr;
 
 		if (GetNavFn && NavDefault)
 		{
-			static int ContextOffset = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.GetNavigationSystem", "WorldContextObject", false);
-			static int ReturnOffset = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.GetNavigationSystem", "ReturnValue", false);
+			static int ContextOffset = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.GetNavigationSystem"), "WorldContextObject", false);
+			static int ReturnOffset = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.GetNavigationSystem"), "ReturnValue", false);
 			std::vector<uint8_t> Params(GetNavFn->GetPropertiesSize() + 32, 0);
 
 			if (ContextOffset != -1 && ReturnOffset != -1)
@@ -1580,7 +1581,7 @@ namespace Bots
 
 		LOG_INFO(LogBots, "NavProbe #{}: World.NavigationSystem={} GetNavigationSystem={} class={} recastNavMesh={} navMeshBoundsVolume={} abstractNavData={}",
 			Runs, (void*)NavSys, (void*)Current, Current ? Current->GetName() : std::string("-"),
-			CountOf(L"/Script/NavigationSystem.RecastNavMesh"), CountOf(L"/Script/NavigationSystem.NavMeshBoundsVolume"), CountOf(L"/Script/NavigationSystem.AbstractNavData"));
+			CountOf(NavW(L"/Script/NavigationSystem.RecastNavMesh").c_str()), CountOf(NavW(L"/Script/NavigationSystem.NavMeshBoundsVolume").c_str()), CountOf(NavW(L"/Script/NavigationSystem.AbstractNavData").c_str()));
 
 		if (Runs == 1 && (Current || NavSys))
 			BotBrain::ListFieldsMatching("NavSys", Current ? Current : NavSys, { "invoker", "generat", "build", "lock", "navdata", "agent", "world", "dirty", "runtime" });
@@ -1609,13 +1610,13 @@ namespace Bots
 		if (gNavExperiment && (Current || NavSys))
 		{
 			// does the navigation mesh exist under the bots? (the system's own path finder answers even without one)
-			static auto ProjectFn = FindObject<UFunction>(L"/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation");
-			static auto NavDefault2 = FindObject(L"/Script/NavigationSystem.Default__NavigationSystemV1");
-			static int PWorld = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation", "WorldContextObject", false);
-			static int PPoint = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation", "Point", false);
-			static int POut = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation", "ProjectedLocation", false);
-			static int PExtent = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation", "QueryExtent", false);
-			static int PReturn = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation", "ReturnValue", false);
+			static auto ProjectFn = FindObject<UFunction>(NavW(L"/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation").c_str());
+			static auto NavDefault2 = FindObject(NavW(L"/Script/NavigationSystem.Default__NavigationSystemV1").c_str());
+			static int PWorld = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation"), "WorldContextObject", false);
+			static int PPoint = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation"), "Point", false);
+			static int POut = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation"), "ProjectedLocation", false);
+			static int PExtent = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation"), "QueryExtent", false);
+			static int PReturn = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation"), "ReturnValue", false);
 			int Hit = 0, Tried = 0;
 
 			if (ProjectFn && NavDefault2 && PWorld != -1 && PPoint != -1 && PReturn != -1)
@@ -1676,7 +1677,7 @@ namespace Bots
 			return;
 
 		// Experiment: no navmesh data. Let the system generate tiles around the bots (invokers), which needs no bounds volume.
-		static auto RegisterFn = FindObject<UFunction>(L"/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker");
+		static auto RegisterFn = FindObject<UFunction>(NavW(L"/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker").c_str());
 		auto System = Current ? Current : NavSys;
 
 		static int CreateTries = 0;
@@ -1729,150 +1730,13 @@ namespace Bots
 				};
 
 				Dump("AthenaNavSystemConfig", Config);
-				Dump("NavigationSystemModuleConfig", FindObject(L"/Script/NavigationSystem.Default__NavigationSystemModuleConfig"));
+				Dump("NavigationSystemModuleConfig", FindObject(NavW(L"/Script/NavigationSystem.Default__NavigationSystemModuleConfig").c_str()));
 				Dump("NavigationSystemConfig", FindObject(L"/Script/Engine.Default__NavigationSystemConfig"));
 				Dump("AthenaNavSystem", FindObject(L"/Script/FortniteGame.Default__AthenaNavSystem"));
-				Dump("NavigationSystemV1", FindObject(L"/Script/NavigationSystem.Default__NavigationSystemV1"));
+				Dump("NavigationSystemV1", FindObject(NavW(L"/Script/NavigationSystem.Default__NavigationSystemV1").c_str()));
 				Dump("Object", FindObject(L"/Script/CoreUObject.Default__Object"));
 			}
 
-			// The engine's own AddNavigationSystemToWorld(World, RunMode, Config, bInitializeForWorld) at 0x24ae500 in this build (found by the signature Reboot
-			// uses for 4.21): creates the system from the config, sets it on the world and runs InitializeForWorld.
-			if (Config && CreateTries == 1)
-			{
-				const auto Base = (uintptr_t)GetModuleHandleW(nullptr);
-				const uint8_t* Code = (const uint8_t*)(Base + 0x24ae500);
-				static const uint8_t Expected[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x83, 0xB9, 0x38, 0x01 };
-				const bool bRight = memcmp(Code, Expected, sizeof(Expected)) == 0;
-				LOG_INFO(LogBots, "NavCreate: AddNavigationSystemToWorld at {:x} looks right: {}", 0x24ae500, bRight);
-
-				if (bRight)
-				{
-					using AddFn = void (*)(UObject*, uint8_t, UObject*, uint8_t);
-					((AddFn)Code)(World, 1, Config, 1);
-					UObject* NavSystem = NavSysOffset != -1 ? World->Get<UObject*>(NavSysOffset) : nullptr;
-					LOG_INFO(LogBots, "NavCreate: World.NavigationSystem is now {} ({})", (void*)NavSystem, NavSystem ? NavSystem->GetName() : std::string("-"));
-
-					if (NavSystem)
-					{
-						// build tiles only around the bots
-						BotBrain::SetPawnBitOn(NavSystem, "bGenerateNavigationOnlyAroundNavigationInvokers", true);
-						BotBrain::SetPawnBitOn(NavSystem, "bInitialBuildingLocked", false);
-
-						// the data actors for the supported agents (virtual slot 98, "SpawnMissingNavigationData")
-						using SpawnFn = void (*)(UObject*);
-						(*(SpawnFn**)NavSystem)[98](NavSystem);
-						LOG_INFO(LogBots, "NavCreate: SpawnMissingNavigationData done, recast actors now {}", UGameplayStatics::GetAllActorsOfClass(World, FindObject<UClass>(L"/Script/NavigationSystem.RecastNavMesh")).Num());
-
-						// one huge navigation bounds volume: its brush is empty, so write its component bounds directly, then tell the system
-						if (auto VolumeClass = FindObject<UClass>(L"/Script/NavigationSystem.NavMeshBoundsVolume"))
-						{
-							auto Volume = World->SpawnActor<AActor>(VolumeClass, FTransform{});
-							LOG_INFO(LogBots, "NavCreate: bounds volume {}", (void*)Volume);
-
-							if (Volume)
-							{
-								// the actor's bounds as the engine sees them (the brush may be empty)
-								auto CallVec = [&](const char* Fn, const char* Param, FVector& Out0, FVector& Out1)
-								{
-									std::string Path = std::string("/Script/Engine.Actor.") + Fn;
-									auto Function = FindObject<UFunction>(std::wstring(Path.begin(), Path.end()).c_str());
-									if (!Function) return false;
-									std::vector<uint8_t> Params(Function->GetPropertiesSize() + 32, 0);
-									const int Origin = FindOffsetStruct(Path.c_str(), "Origin", false), Extent = FindOffsetStruct(Path.c_str(), "BoxExtent", false);
-									Volume->ProcessEvent(Function, Params.data());
-									if (Origin != -1) Out0 = *(FVector*)(Params.data() + Origin);
-									if (Extent != -1) Out1 = *(FVector*)(Params.data() + Extent);
-									return true;
-								};
-
-								FVector Origin{}, Extent{};
-								CallVec("GetActorBounds", "", Origin, Extent);
-								LOG_INFO(LogBots, "NavCreate: volume bounds origin ({:.0f}, {:.0f}, {:.0f}) extent ({:.0f}, {:.0f}, {:.0f})", Origin.X, Origin.Y, Origin.Z, Extent.X, Extent.Y, Extent.Z);
-
-								static int BrushOffset = Volume->GetOffset("Brush", false);
-								LOG_INFO(LogBots, "NavCreate: volume Brush model {}", BrushOffset != -1 ? (void*)Volume->Get<UObject*>(BrushOffset) : nullptr);
-
-								// The bounds member of a scene component is not a reflected property, so find where it is: on a bot's capsule it holds the bot's position
-								// followed by the capsule's half sizes. Write a huge box at that place in the volume's component, then let the system re-read it.
-								{
-									static int PawnRoot = Pawns.front()->GetOffset("RootComponent", false);
-									UObject* Capsule = PawnRoot != -1 ? Pawns.front()->Get<UObject*>(PawnRoot) : nullptr;
-									const FVector Here = Pawns.front()->GetActorLocation();
-									int Found = -1;
-
-									for (int At = 0x40; Capsule && At < 0x400; At += 4)
-									{
-										const float* F = (const float*)((uint8_t*)Capsule + At);
-
-										if (std::fabs(F[0] - Here.X) < 2.0f && std::fabs(F[1] - Here.Y) < 2.0f && std::fabs(F[2] - Here.Z) < 2.0f && F[3] > 10.0f && F[3] < 100.0f && F[5] > 10.0f && F[5] < 200.0f && F[6] > 20.0f && F[6] < 300.0f)
-										{
-											Found = At;
-											break;
-										}
-									}
-
-									static int RootOff2 = Volume->GetOffset("RootComponent", false);
-									UObject* VolumeRoot = RootOff2 != -1 ? Volume->Get<UObject*>(RootOff2) : nullptr;
-									LOG_INFO(LogBots, "NavCreate: scene component bounds found at offset {} (capsule {}, volume root {})", Found, (void*)Capsule, (void*)VolumeRoot);
-
-									if (Found != -1 && VolumeRoot)
-									{
-										float* Box = (float*)((uint8_t*)VolumeRoot + Found);
-										Box[0] = 0.0f; Box[1] = 0.0f; Box[2] = 0.0f;
-										Box[3] = 250000.0f; Box[4] = 250000.0f; Box[5] = 60000.0f;
-										Box[6] = 400000.0f;
-										Extent = FVector{ 250000.0f, 250000.0f, 60000.0f };
-
-										if (auto BoundsFn = FindObject<UFunction>(L"/Script/NavigationSystem.NavigationSystemV1.OnNavigationBoundsUpdated"))
-										{
-											static int VolumeParam = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.OnNavigationBoundsUpdated", "NavVolume", false);
-											std::vector<uint8_t> Params(BoundsFn->GetPropertiesSize() + 16, 0);
-
-											if (VolumeParam != -1)
-												*(UObject**)(Params.data() + VolumeParam) = Volume;
-
-											NavSystem->ProcessEvent(BoundsFn, Params.data());
-											LOG_INFO(LogBots, "NavCreate: wrote the bounds and called OnNavigationBoundsUpdated");
-										}
-
-										CallVec("GetActorBounds", "", Origin, Extent);
-										LOG_INFO(LogBots, "NavCreate: the engine now reads the volume's extent as ({:.0f}, {:.0f}, {:.0f})", Extent.X, Extent.Y, Extent.Z);
-									}
-								}
-
-								if (false)
-								{
-									static auto ScaleFn = FindObject<UFunction>(L"/Script/Engine.Actor.SetActorScale3D");
-									static int NewScale = FindOffsetStruct("/Script/Engine.Actor.SetActorScale3D", "NewScale3D", false);
-
-									if (ScaleFn && NewScale != -1)
-									{
-										std::vector<uint8_t> Params(ScaleFn->GetPropertiesSize() + 16, 0);
-										*(FVector*)(Params.data() + NewScale) = FVector{ 250000.0f / Extent.X, 250000.0f / Extent.Y, 60000.0f / Extent.Z };
-										Volume->ProcessEvent(ScaleFn, Params.data());
-									}
-
-									CallVec("GetActorBounds", "", Origin, Extent);
-									LOG_INFO(LogBots, "NavCreate: after scaling, extent ({:.0f}, {:.0f}, {:.0f})", Extent.X, Extent.Y, Extent.Z);
-
-									if (auto BoundsFn = FindObject<UFunction>(L"/Script/NavigationSystem.NavigationSystemV1.OnNavigationBoundsUpdated"))
-									{
-										static int VolumeParam = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.OnNavigationBoundsUpdated", "NavVolume", false);
-										std::vector<uint8_t> Params(BoundsFn->GetPropertiesSize() + 16, 0);
-
-										if (VolumeParam != -1)
-											*(UObject**)(Params.data() + VolumeParam) = Volume;
-
-										NavSystem->ProcessEvent(BoundsFn, Params.data());
-										LOG_INFO(LogBots, "NavCreate: OnNavigationBoundsUpdated called");
-									}
-								}
-							}
-						}
-					}
-				}
-			}
 
 			if (OverrideClass && Config && false)
 			{
@@ -1926,7 +1790,7 @@ namespace Bots
 		{
 			bBuiltSomething = true;
 
-			if (auto RecastClass = FindObject<UClass>(L"/Script/NavigationSystem.RecastNavMesh"))
+			if (auto RecastClass = FindObject<UClass>(NavW(L"/Script/NavigationSystem.RecastNavMesh").c_str()))
 			{
 				if (UGameplayStatics::GetAllActorsOfClass(World, RecastClass).Num() == 0)
 				{
@@ -1944,9 +1808,9 @@ namespace Bots
 
 		if (RegisterFn)
 		{
-			static int InvokerOffset = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker", "Invoker", false);
-			static int GenerationOffset = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker", "TileGenerationRadius", false);
-			static int RemovalOffset = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker", "TileRemovalRadius", false);
+			static int InvokerOffset = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker"), "Invoker", false);
+			static int GenerationOffset = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker"), "TileGenerationRadius", false);
+			static int RemovalOffset = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker"), "TileRemovalRadius", false);
 			int Registered = 0;
 
 			for (auto Pawn : Pawns)
@@ -1976,7 +1840,7 @@ namespace Bots
 	static int EnsureNavCollisions()
 	{
 		static auto MeshClass = FindObject<UClass>(L"/Script/Engine.StaticMesh");
-		static auto NavCollisionClass = FindObject<UClass>(L"/Script/NavigationSystem.NavCollision");
+		static auto NavCollisionClass = FindObject<UClass>(NavW(L"/Script/NavigationSystem.NavCollision").c_str());
 		static int NavCollisionOffset = FindOffsetStruct("/Script/Engine.StaticMesh", "NavCollision", false);
 		static int BodySetupOffset = FindOffsetStruct("/Script/Engine.StaticMesh", "BodySetup", false);
 		static int HasNavOffset = FindOffsetStruct("/Script/Engine.StaticMesh", "bHasNavigationData", false);
@@ -2018,34 +1882,31 @@ namespace Bots
 		__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 	}
 
+	// the box the navigation mesh may cover: the whole island, centred on the origin (a tuning choice, not something the game dictates)
+	constexpr float NavBoundsHalfXY = 250000.0f, NavBoundsHalfZ = 60000.0f;
+
 	static void NavUnlock(UObject* NavSystem, UWorld* World, const FVector& Center, const FVector& Half)
 	{
-		static uint64_t LockOffset = 0;
-		if (!LockOffset)
-		{
-			// NavBuildingLockFlags: the byte the build lock lives in. ZoneHusks reads it from
-			// PrepareBoundsAndUnlock's disassembly; keep the 7.30 constant as the fallback.
-			LockOffset = 0x398;
-		}
+		// the byte the build lock lives in, read from the game's own ReleaseInitialBuildingLock
+		static auto AthenaDefault = FindObject(L"/Script/FortniteGame.Default__AthenaNavSystem");
+		const auto NavLock = ZoneFinder::FindNavLock(AthenaDefault ? AthenaDefault->VFTable : nullptr);
+		const int LockOffset = NavLock.FlagsOffset;
 
-		const uint64_t Base = (uint64_t)GetModuleHandleW(0);
-		const uint64_t PrepareFns[] = { ZoneFinder::PrepareBoundsAndUnlock(), ZoneFinder::AthenaPrepareBoundsAndUnlock() };
 		const int BoundsOffset = ZoneFinder::NavSystemBoundsOffset();
-		void* PrepareSlot = nullptr;
-
-		for (int i = 0; NavSystem->VFTable && i < 0x200 && !PrepareSlot; ++i)
-			for (auto Fn : PrepareFns)
-				if (Fn && (uint64_t)NavSystem->VFTable[i] == Fn) PrepareSlot = NavSystem->VFTable[i];
+		const int PrepareIndex = ZoneFinder::PrepareBoundsSlot(NavSystem->VFTable);
+		void* PrepareSlot = PrepareIndex >= 0 ? NavSystem->VFTable[PrepareIndex] : nullptr;
 
 		LOG_INFO(LogBots, "NavMesh: PrepareBoundsAndUnlock {} (bounds copy 0x{:x})", PrepareSlot ? "found" : "NOT in vtable", BoundsOffset);
 
-		if (PrepareSlot && BoundsOffset > 0)
+		const auto Layout = ZoneFinder::FindNavBoundsLayout();
+
+		if (PrepareSlot && BoundsOffset > 0 && Layout.Size > 0 && Layout.Size <= 0x80)
 		{
-			alignas(8) uint8_t Bounds[0x2c];
-			memcpy(Bounds, (uint8_t*)NavSystem + BoundsOffset, sizeof(Bounds));
-			*(FVector*)(Bounds + 0x04) = FVector(Center.X - Half.X, Center.Y - Half.Y, Center.Z - Half.Z);
-			*(FVector*)(Bounds + 0x10) = FVector(Center.X + Half.X, Center.Y + Half.Y, Center.Z + Half.Z);
-			Bounds[0x1c] = 1;
+			alignas(8) uint8_t Bounds[0x80];
+			memcpy(Bounds, (uint8_t*)NavSystem + BoundsOffset, Layout.Size);
+			*(FVector*)(Bounds + Layout.Min) = FVector(Center.X - Half.X, Center.Y - Half.Y, Center.Z - Half.Z);
+			*(FVector*)(Bounds + Layout.Max) = FVector(Center.X + Half.X, Center.Y + Half.Y, Center.Z + Half.Z);
+			Bounds[Layout.Valid] = 1;
 
 			static int LevelOffset = World->GetOffset("PersistentLevel", false);
 			auto Level = LevelOffset != -1 ? World->Get<UObject*>(LevelOffset) : nullptr;
@@ -2054,27 +1915,30 @@ namespace Bots
 			if (Item && Item->SerialNumber == 0)
 				Item->SerialNumber = 0x40000000 + Level->InternalIndex;
 
-			*(int*)(Bounds + 0x24) = Level ? Level->InternalIndex : -1;
-			*(int*)(Bounds + 0x28) = Item ? Item->SerialNumber : 0;
-			LOG_INFO(LogBots, "NavMesh: bounds level {} (index {}, serial {})", Level ? Level->GetName() : std::string("NONE"), *(int*)(Bounds + 0x24), *(int*)(Bounds + 0x28));
+			*(int*)(Bounds + Layout.Level) = Level ? Level->InternalIndex : -1;
+			*(int*)(Bounds + Layout.Level + 4) = Item ? Item->SerialNumber : 0;
+			LOG_INFO(LogBots, "NavMesh: bounds level {} (index {}, serial {})", Level ? Level->GetName() : std::string("NONE"), *(int*)(Bounds + Layout.Level), *(int*)(Bounds + Layout.Level + 4));
 			NavSafeVirtualCall(PrepareSlot, NavSystem, Bounds);
 		}
 
-		uint8_t* Lock = LockOffset ? (uint8_t*)((uint8_t*)NavSystem + LockOffset) : nullptr;
+		uint8_t* Lock = LockOffset > 0 ? (uint8_t*)((uint8_t*)NavSystem + LockOffset) : nullptr;
 		if (Lock && *Lock)
 		{
-			void* ReleaseSlot = NavSystem->VFTable ? NavSystem->VFTable[ZoneFinder::Fixed730::NavReleaseInitialBuildingLockSlot / 8] : nullptr;
-			bool bInside = (uint64_t)ReleaseSlot >= Base && (uint64_t)ReleaseSlot < Base + 0x4000000;
+			// the game's own release, through this nav system's vtable (the slot is the one of Athena's override); the bit is cleared by hand if it did not
+			void* ReleaseFn = NavLock.Slot >= 0 && NavSystem->VFTable ? NavSystem->VFTable[NavLock.Slot] : nullptr;
+			const auto ExeBase = (uint64_t)GetModuleHandleW(0);
+			const auto ExeSize = ((PIMAGE_NT_HEADERS)(ExeBase + ((PIMAGE_DOS_HEADER)ExeBase)->e_lfanew))->OptionalHeader.SizeOfImage;
 
-			if (bInside)
+			if ((uint64_t)ReleaseFn >= ExeBase && (uint64_t)ReleaseFn < ExeBase + ExeSize)
 			{
-				const bool bOk = NavSafeVirtualCall(ReleaseSlot, NavSystem, nullptr);
-				LOG_INFO(LogBots, "NavMesh: ReleaseInitialBuildingLock {} (lock 0x{:x} -> 0x{:x})", bOk ? "ran" : "FAULTED", (int)*Lock, (int)*Lock);
+				const uint8_t Before = *Lock;
+				const bool bOk = NavSafeVirtualCall(ReleaseFn, NavSystem, nullptr);
+				LOG_INFO(LogBots, "NavMesh: ReleaseInitialBuildingLock {} (lock 0x{:x} -> 0x{:x})", bOk ? "ran" : "FAULTED", (int)Before, (int)*Lock);
 			}
 
 			if (*Lock)
 			{
-				*Lock &= ~4;
+				*Lock &= NavLock.KeepMask; // the same AND the game's own override does
 				LOG_INFO(LogBots, "NavMesh: cleared initial build lock bit by hand (now 0x{:x})", (int)*Lock);
 			}
 		}
@@ -2082,8 +1946,67 @@ namespace Bots
 
 	// The navigation mesh for real (gNavMesh): the game's own Athena navigation system is created in the world, given one huge bounds volume, and
 	// every bot is registered as an "invoker" so tiles of mesh get built around it. Found by taking the engine apart (see the notes in the NavProbe experiment above).
+	// -BOT_DUMPCODE: the exe's code is encrypted on disk and decrypted at run time, so offline analysis needs the running image. Writes every executable section
+	// (unreadable pages as zeros) plus sections.txt to ./reboot_code_dump/, next to the exe's working directory, once.
+	static void DumpExeCode()
+	{
+		static bool bDone = false;
+
+		if (bDone)
+			return;
+
+		bDone = true;
+		const uint64_t Base = (uint64_t)GetModuleHandleW(0);
+		auto Nt = (PIMAGE_NT_HEADERS)(Base + ((PIMAGE_DOS_HEADER)Base)->e_lfanew);
+		auto Section = IMAGE_FIRST_SECTION(Nt);
+		std::filesystem::create_directories("reboot_code_dump");
+		std::ofstream Info("reboot_code_dump/sections.txt");
+		Info << "base 0x" << std::hex << Base << " size 0x" << Nt->OptionalHeader.SizeOfImage << "\n";
+
+		for (int i = 0; i < Nt->FileHeader.NumberOfSections; ++i, ++Section)
+		{
+			char Name[9] = {};
+			memcpy(Name, Section->Name, 8);
+			const uint32_t Size = Section->Misc.VirtualSize;
+			Info << Name << " rva " << std::hex << Section->VirtualAddress << " vsize " << Size << " flags " << Section->Characteristics << "\n";
+
+			if (!(Section->Characteristics & IMAGE_SCN_MEM_EXECUTE))
+				continue;
+
+			char File[96];
+			snprintf(File, sizeof(File), "reboot_code_dump/code_%x.bin", Section->VirtualAddress);
+			std::ofstream Out(File, std::ios::binary);
+			std::vector<uint8_t> Chunk(0x10000);
+			uint64_t Unreadable = 0;
+
+			for (uint32_t At = 0; At < Size; At += (uint32_t)Chunk.size())
+			{
+				const uint32_t N = (std::min)((uint32_t)Chunk.size(), Size - At);
+				const uint8_t* Source = (const uint8_t*)(Base + Section->VirtualAddress + At);
+				MEMORY_BASIC_INFORMATION Info2{};
+
+				if (VirtualQuery(Source, &Info2, sizeof(Info2)) && Info2.State == MEM_COMMIT && !(Info2.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && Source + N <= (const uint8_t*)Info2.BaseAddress + Info2.RegionSize)
+					memcpy(Chunk.data(), Source, N);
+				else
+				{
+					memset(Chunk.data(), 0, N);
+					Unreadable += N;
+				}
+
+				Out.write((const char*)Chunk.data(), N);
+			}
+
+			Info << "  dumped " << File << " unreadable " << std::dec << Unreadable << "\n";
+		}
+
+		LOG_INFO(LogBots, "DumpCode: executable sections written to reboot_code_dump/");
+	}
+
 	static void NavMeshSetup(float Now, const std::vector<AFortPlayerPawnAthena*>& Pawns)
 	{
+		if (gDumpCode)
+			DumpExeCode();
+
 		static bool bCreated = false, bFailed = false;
 		static float StartedAt = 0.0f, NextReadyCheck = 0.0f, NextLog = 0.0f;
 		static std::unordered_set<uint64_t> Registered;
@@ -2110,55 +2033,41 @@ namespace Bots
 		{
 			bCreated = true;
 
+			// A build without PrepareBoundsAndUnlock (Season 2) cannot be unlocked the way this setup needs: the lock is never released and the next bounds
+			// update crashed the engine there. Those bots keep their own grid and the world gets no navigation system from us.
+			if (!ZoneFinder::PrepareBoundsAndUnlock())
+			{
+				bFailed = true;
+				LOG_WARN(LogBots, "NavMesh: this build has no PrepareBoundsAndUnlock, no mesh is made: bots keep their own grid");
+				return;
+			}
+
 			// Without these the Recast tiles stay empty on a client-exe server.
 			EnsureNavCollisions();
 
-			UObject* Config = nullptr;
-
-			if (auto Settings = FindObject(L"/Script/FortniteGame.Default__AthenaAISettings"))
+			// This build's AddNavigationSystemToWorld is not used (no signature for 7.30): the navigation system object is spawned directly and handed to the world,
+			// then the flags, bounds volume and invokers below do the rest.
+			if (NavSysOffset == -1)
 			{
-				static int ConfigOffset = Settings->GetOffset("NavigationSystemConfig", false);
-
-				if (ConfigOffset != -1)
-					Config = Settings->Get<UObject*>(ConfigOffset);
+				bFailed = true;
+				LOG_WARN(LogBots, "NavMesh: cannot set up (no World.NavigationSystem offset): bots keep their own grid");
+				return;
 			}
 
-			if (!Config)
-				Config = FindObject(L"/Script/FortniteGame.Default__AthenaNavSystemConfig");
+			static auto NavClass = FindObject<UClass>(L"/Script/FortniteGame.FortNavSystem");
+			if (!NavClass) NavClass = FindObject<UClass>(L"/Script/FortniteGame.AthenaNavSystem");
+			if (!NavClass) NavClass = FindObject<UClass>(NavW(L"/Script/NavigationSystem.NavigationSystemV1").c_str());
+			UObject* Spawned = NavClass ? UGameplayStatics::SpawnObject(NavClass, World) : nullptr;
 
-			// the engine function, by its place in this exact build and the first bytes it must start with
-			const auto Base = (uintptr_t)GetModuleHandleW(nullptr);
-			const uint8_t* Code = (const uint8_t*)(Base + 0x24ae500);
-			static const uint8_t Expected[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x83, 0xB9, 0x38, 0x01 };
-
-			if (!Config || NavSysOffset == -1 || memcmp(Code, Expected, sizeof(Expected)) != 0)
+			if (!Spawned)
 			{
-				// The 0x24ae500 prologue is from a different engine build (it fails here). Fall back
-				// to creating the navigation system the way the STW/Zone code does: spawn the class
-				// directly and hand it to the world, then let the bounds/ready steps below do the rest.
-				static auto NavClass = FindObject<UClass>(L"/Script/FortniteGame.FortNavSystem");
-				if (!NavClass) NavClass = FindObject<UClass>(L"/Script/FortniteGame.AthenaNavSystem");
-				if (!NavClass) NavClass = FindObject<UClass>(L"/Script/NavigationSystem.NavigationSystemV1");
-				UObject* Spawned = (!NavClass || NavSysOffset == -1) ? nullptr : UGameplayStatics::SpawnObject(NavClass, World);
-
-				if (!Spawned)
-				{
-					bFailed = true;
-					LOG_WARN(LogBots, "NavMesh: cannot set up (config {}, navsys offset {}, AddNavigationSystem bytes match {}, spawned {}): bots keep their own grid",
-						(void*)Config, NavSysOffset, memcmp(Code, Expected, sizeof(Expected)) == 0, (void*)Spawned);
-					return;
-				}
-
-				World->Get<UObject*>(NavSysOffset) = Spawned;
-				LOG_INFO(LogBots, "NavMesh: spawned navigation system {} directly (AddNavigationSystem signature did not match)", Spawned->GetName());
-				Code = nullptr; // no engine function to call; the rest of the setup uses the object
+				bFailed = true;
+				LOG_WARN(LogBots, "NavMesh: cannot set up (nav system class {}): bots keep their own grid", (void*)NavClass);
+				return;
 			}
 
-			if (Code)
-			{
-				using AddFn = void (*)(UObject*, uint8_t, UObject*, uint8_t);
-				((AddFn)Code)(World, 1, Config, 1);
-			}
+			World->Get<UObject*>(NavSysOffset) = Spawned;
+			LOG_INFO(LogBots, "NavMesh: spawned navigation system {}", Spawned->GetName());
 
 			UObject* NavSystem = World->Get<UObject*>(NavSysOffset);
 
@@ -2178,9 +2087,9 @@ namespace Bots
 			BotBrain::SetPawnBitOn(NavSystem, "bUseJumpLinkActors", true);
 
 			// a few tile jobs at a time so the server's frame time is not eaten
-			if (auto JobsFn = FindObject<UFunction>(L"/Script/NavigationSystem.NavigationSystemV1.SetMaxSimultaneousTileGenerationJobsCount"))
+			if (auto JobsFn = FindObject<UFunction>(NavW(L"/Script/NavigationSystem.NavigationSystemV1.SetMaxSimultaneousTileGenerationJobsCount").c_str()))
 			{
-				static int JobsParam = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.SetMaxSimultaneousTileGenerationJobsCount", "InMaxNumberOfJobs", false);
+				static int JobsParam = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.SetMaxSimultaneousTileGenerationJobsCount"), "InMaxNumberOfJobs", false);
 				std::vector<uint8_t> Params(JobsFn->GetPropertiesSize() + 16, 0);
 
 				if (JobsParam != -1)
@@ -2189,14 +2098,13 @@ namespace Bots
 				NavSystem->ProcessEvent(JobsFn, Params.data());
 			}
 
-			using SpawnFn = void (*)(UObject*);
-			(*(SpawnFn**)NavSystem)[98](NavSystem); // SpawnMissingNavigationData
-
+			// No call to SpawnMissingNavigationData: once the bounds volume and the invokers exist the system spawns its Recast data actors itself (tested: 2 within 4 s).
 			// the bounds volume: no shape on the server, so write its component's bounds (not a reflected property; found by looking for a pawn's position in its capsule)
-			if (auto VolumeClass = FindObject<UClass>(L"/Script/NavigationSystem.NavMeshBoundsVolume"))
+			if (auto VolumeClass = FindObject<UClass>(NavW(L"/Script/NavigationSystem.NavMeshBoundsVolume").c_str()))
 			{
 				auto Volume = World->SpawnActor<AActor>(VolumeClass, FTransform{});
 				BoundsVolume = Volume;
+
 				static int PawnRoot = Pawns.front()->GetOffset("RootComponent", false);
 				UObject* Capsule = PawnRoot != -1 ? Pawns.front()->Get<UObject*>(PawnRoot) : nullptr;
 				const FVector Here = Pawns.front()->GetActorLocation();
@@ -2213,6 +2121,9 @@ namespace Bots
 					}
 				}
 
+				if (Found == -1)
+					LOG_WARN(LogBots, "NavMesh: the pawn's position was not found in its capsule component (offset scan 0x40-0x400): the bounds volume keeps its empty bounds");
+
 				static int VolumeRootOffset = Volume ? Volume->GetOffset("RootComponent", false) : -1;
 				UObject* VolumeRoot = (Volume && VolumeRootOffset != -1) ? Volume->Get<UObject*>(VolumeRootOffset) : nullptr;
 
@@ -2220,12 +2131,12 @@ namespace Bots
 				{
 					float* Box = (float*)((uint8_t*)VolumeRoot + Found);
 					Box[0] = 0.0f; Box[1] = 0.0f; Box[2] = 0.0f;
-					Box[3] = 250000.0f; Box[4] = 250000.0f; Box[5] = 60000.0f;
-					Box[6] = 400000.0f;
+					Box[3] = NavBoundsHalfXY; Box[4] = NavBoundsHalfXY; Box[5] = NavBoundsHalfZ;
+					Box[6] = std::sqrt(2.0f * NavBoundsHalfXY * NavBoundsHalfXY + NavBoundsHalfZ * NavBoundsHalfZ); // the sphere that holds the box
 
-					if (auto BoundsFn = FindObject<UFunction>(L"/Script/NavigationSystem.NavigationSystemV1.OnNavigationBoundsUpdated"))
+					if (auto BoundsFn = FindObject<UFunction>(NavW(L"/Script/NavigationSystem.NavigationSystemV1.OnNavigationBoundsUpdated").c_str()))
 					{
-						static int VolumeParam = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.OnNavigationBoundsUpdated", "NavVolume", false);
+						static int VolumeParam = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.OnNavigationBoundsUpdated"), "NavVolume", false);
 						std::vector<uint8_t> Params(BoundsFn->GetPropertiesSize() + 16, 0);
 
 						if (VolumeParam != -1)
@@ -2239,7 +2150,8 @@ namespace Bots
 			}
 
 			// Build the FortNavigationGraph and release the initial build lock so tiles can generate.
-			NavUnlock(NavSystem, World, FVector{ 0.0f, 0.0f, 0.0f }, FVector{ 250000.0f, 250000.0f, 60000.0f });
+			NavUnlock(NavSystem, World, FVector{ 0.0f, 0.0f, 0.0f }, FVector{ NavBoundsHalfXY, NavBoundsHalfXY, NavBoundsHalfZ });
+
 		}
 
 		auto NavSystem = NavSysOffset != -1 ? World->Get<UObject*>(NavSysOffset) : nullptr;
@@ -2248,10 +2160,10 @@ namespace Bots
 			return;
 
 		// every bot builds mesh around itself
-		static auto RegisterFn = FindObject<UFunction>(L"/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker");
-		static int InvokerOffset = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker", "Invoker", false);
-		static int GenerationOffset = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker", "TileGenerationRadius", false);
-		static int RemovalOffset = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker", "TileRemovalRadius", false);
+		static auto RegisterFn = FindObject<UFunction>(NavW(L"/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker").c_str());
+		static int InvokerOffset = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker"), "Invoker", false);
+		static int GenerationOffset = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker"), "TileGenerationRadius", false);
+		static int RemovalOffset = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.RegisterNavigationInvoker"), "TileRemovalRadius", false);
 
 		if (RegisterFn && InvokerOffset != -1)
 		{
@@ -2279,12 +2191,12 @@ namespace Bots
 		{
 			NextReadyCheck = Now + 5.0f;
 
-			static auto ProjectFn = FindObject<UFunction>(L"/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation");
-			static auto NavDefault = FindObject(L"/Script/NavigationSystem.Default__NavigationSystemV1");
-			static int PWorld = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation", "WorldContextObject", false);
-			static int PPoint = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation", "Point", false);
-			static int PExtent = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation", "QueryExtent", false);
-			static int PReturn = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation", "ReturnValue", false);
+			static auto ProjectFn = FindObject<UFunction>(NavW(L"/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation").c_str());
+			static auto NavDefault = FindObject(NavW(L"/Script/NavigationSystem.Default__NavigationSystemV1").c_str());
+			static int PWorld = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation"), "WorldContextObject", false);
+			static int PPoint = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation"), "Point", false);
+			static int PExtent = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation"), "QueryExtent", false);
+			static int PReturn = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.K2_ProjectPointToNavigation"), "ReturnValue", false);
 			int Hit = 0, Tried = 0;
 
 			if (ProjectFn && NavDefault && PWorld != -1 && PPoint != -1 && PReturn != -1)
@@ -2323,8 +2235,8 @@ namespace Bots
 			{
 				NextTried = Now + 30.0f;
 				LOG_INFO(LogBots, "NavMesh: not up yet ({} of {} grounded bots have mesh under them; {} recast data actors, {} bounds volumes)", Hit, Tried,
-					UGameplayStatics::GetAllActorsOfClass(World, FindObject<UClass>(L"/Script/NavigationSystem.RecastNavMesh")).Num(),
-					UGameplayStatics::GetAllActorsOfClass(World, FindObject<UClass>(L"/Script/NavigationSystem.NavMeshBoundsVolume")).Num());
+					UGameplayStatics::GetAllActorsOfClass(World, FindObject<UClass>(NavW(L"/Script/NavigationSystem.RecastNavMesh").c_str())).Num(),
+					UGameplayStatics::GetAllActorsOfClass(World, FindObject<UClass>(NavW(L"/Script/NavigationSystem.NavMeshBoundsVolume").c_str())).Num());
 			}
 
 			// still nothing a minute or two in: tell the system about the bounds again and register everybody again (a few times at most)
@@ -2337,9 +2249,9 @@ namespace Bots
 
 				if (BoundsVolume)
 				{
-					if (auto BoundsFn = FindObject<UFunction>(L"/Script/NavigationSystem.NavigationSystemV1.OnNavigationBoundsUpdated"))
+					if (auto BoundsFn = FindObject<UFunction>(NavW(L"/Script/NavigationSystem.NavigationSystemV1.OnNavigationBoundsUpdated").c_str()))
 					{
-						static int VolumeParam = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.OnNavigationBoundsUpdated", "NavVolume", false);
+						static int VolumeParam = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.OnNavigationBoundsUpdated"), "NavVolume", false);
 						std::vector<uint8_t> Params(BoundsFn->GetPropertiesSize() + 16, 0);
 
 						if (VolumeParam != -1)

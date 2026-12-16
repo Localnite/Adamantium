@@ -321,7 +321,10 @@ namespace Zone
 		void SetUpLobbyState(UObject* LobbyHost)
 		{
 			using SetupLobbyStateFn = void (*)(UObject*, int);
-			((SetupLobbyStateFn)LobbyHost->VFTable[ZoneFinder::Fixed730::LobbySetupLobbyStateSlot / 8])(LobbyHost, RebootConfig::Get().Stw.MaxPlayers);
+			if (auto SetupLobbyState = (SetupLobbyStateFn)ZoneFinder::VirtualAt(LobbyHost->VFTable, ZoneFinder::LobbySetupLobbyStateSlot()))
+				SetupLobbyState(LobbyHost, RebootConfig::Get().Stw.MaxPlayers);
+			else
+				LOG_WARN(LogDev, "Zone matchmaking: no SetupLobbyState slot, the lobby state is not set up");
 
 			UObject* LobbyState = LobbyStateOf(LobbyHost);
 			LOG_INFO(LogDev, "Zone matchmaking: lobby state {} (Role {})", LobbyState ? LobbyState->GetName() : "NONE", RoleOf(LobbyState));
@@ -521,10 +524,15 @@ namespace Zone
 
 		// one team of MaxPlayers, one party per mission; NAME_GameSession like the game's own
 		using InitHostBeaconFn = bool (*)(UObject*, int, int, int, FName, int);
-		const bool bInit = ((InitHostBeaconFn)gPartyHost->VFTable[ZoneFinder::Fixed730::BeaconHostObjectInitSlot / 8])(gPartyHost, 1, Cfg.MaxPlayers, Cfg.MaxPlayers, UKismetStringLibrary::Conv_StringToName(L"GameSession"), 0);
+		auto PartyInit = (InitHostBeaconFn)ZoneFinder::VirtualAt(gPartyHost->VFTable, ZoneFinder::PartyBeaconInitSlot());
+		const bool bInit = PartyInit && PartyInit(gPartyHost, 1, Cfg.MaxPlayers, Cfg.MaxPlayers, UKismetStringLibrary::Conv_StringToName(L"GameSession"), 0);
 
 		using RegisterHostFn = void (*)(UObject*, UObject*);
-		((RegisterHostFn)gBeaconHost->VFTable[ZoneFinder::Fixed730::BeaconRegisterHostSlot / 8])(gBeaconHost, gPartyHost);
+		auto RegisterHost = (RegisterHostFn)ZoneFinder::VirtualAt(gBeaconHost->VFTable, ZoneFinder::BeaconRegisterHostSlot());
+		if (RegisterHost)
+			RegisterHost(gBeaconHost, gPartyHost);
+		else
+			LOG_WARN(LogDev, "Zone matchmaking: no RegisterHost slot, the party host is not registered");
 
 		// The PvE lobby beacon: once allowed to proceed, the client connects a FortLobbyBeaconClientPvE to the same port and logs in to the
 		// mission's lobby (without a host for it the beacon answered "Join failure, Couldn't spawn beacon", 2026-11-07). Set up like
@@ -536,8 +544,10 @@ namespace Zone
 			if (gLobbyHost)
 			{
 				using LobbyInitFn = bool (*)(UObject*, FName);
-				bLobby = ((LobbyInitFn)gLobbyHost->VFTable[ZoneFinder::Fixed730::BeaconHostObjectInitSlot / 8])(gLobbyHost, UKismetStringLibrary::Conv_StringToName(L"GameSession"));
-				((RegisterHostFn)gBeaconHost->VFTable[ZoneFinder::Fixed730::BeaconRegisterHostSlot / 8])(gBeaconHost, gLobbyHost);
+				auto LobbyInit = (LobbyInitFn)ZoneFinder::VirtualAt(gLobbyHost->VFTable, ZoneFinder::LobbyBeaconInitSlot());
+				bLobby = LobbyInit && LobbyInit(gLobbyHost, UKismetStringLibrary::Conv_StringToName(L"GameSession"));
+				if (RegisterHost)
+					RegisterHost(gBeaconHost, gLobbyHost);
 
 				SetUpLobbyState(gLobbyHost);
 

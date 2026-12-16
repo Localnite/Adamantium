@@ -59,35 +59,57 @@ namespace ZoneFinder
 	uint8_t* CurveTableWarningVerbosity();   // the log category verbosity byte FCurveTableRowHandle::Eval checks before warning
 
 	// ---- navigation (ZoneHusks.cpp)
-	uint64_t PrepareBoundsAndUnlock();       // UFortNavSystem::PrepareBoundsAndUnlock
-	uint64_t AthenaPrepareBoundsAndUnlock(); // the Athena nav system's override (jumps to it)
+	uint64_t PrepareBoundsAndUnlock();       // UFortNavSystem::PrepareBoundsAndUnlock, found by the string it logs (any build)
+	int PrepareBoundsSlot(void** NavSystemVTable); // the vtable index holding it (or an override that only jumps to it) in a nav system's vtable; -1 if none
 	int NavSystemBoundsOffset();             // the nav system's own FNavigationBounds copy, read from PrepareBoundsAndUnlock; -1 if not found
+
+	// The layout of the FNavigationBounds PrepareBoundsAndUnlock takes (and keeps a copy of at NavSystemBoundsOffset): UniqueID, FBox AreaBox, FNavAgentSelector SupportedAgents,
+	// TWeakObjectPtr<ULevel> Level. Built from the reflected sizes of its members and checked against the stores the game's own function makes into its copy. Size is -1 if
+	// either step fails. Level is the weak pointer's object index; its serial number follows.
+	struct NavBoundsLayout { int Size = -1; int Min = -1, Max = -1, Valid = -1, Level = -1; };
+	NavBoundsLayout FindNavBoundsLayout();
+	// The vtable slot of UNavigationSystemV1::ReleaseInitialBuildingLock and the NavBuildingLockFlags offset (not reflected) it clears a bit of. Both come
+	// from Athena's override ("and byte [rcx+NavBuildingLockFlags], 0xfb; ret"), which is found in the vtable of Default__AthenaNavSystem (pass its VFTable);
+	// any nav system object then releases the lock with its own vtable[Slot]. -1 if not found.
+	struct NavLock { int Slot = -1; int FlagsOffset = -1; uint8_t KeepMask = 0xff; }; // KeepMask: the mask that override ANDs the byte with (its immediate), to clear the lock by hand
+	NavLock FindNavLock(void** AthenaNavSystemVTable);
+
+	// Where a UProperty keeps its ArrayDim and ElementSize (not reflected). Calibrated on reflected properties whose values are known: Box.IsValid (1 x 1 byte), Vector.X
+	// (1 x 4) and Box.Min (1 x 12). -1 if no single offset fits all three.
+	struct PropertyLayout { int ArrayDim = -1; int ElementSize = -1; };
+	PropertyLayout FindPropertyLayout();
 
 	// ---- net driver fallbacks (NetDriver.cpp), when Reboot's own finders miss on this build
 	uint64_t CreateChannelByName();
 	uint64_t SetChannelActor();
 	uint64_t ReplicateActor();
 
+	// ---- vtable slots of the STW classes. Each is the index of a function (found by signature) in the class's default object's vtable, so it follows the build. The
+	// objective's own three virtuals are shared return stubs with nothing to match, so they are placed next to the real functions around them (a neighbour, +1).
+	// All return -1 if not found; VirtualAt gives the entry or nullptr.
+	void* VirtualAt(void** VTable, int Slot);
+	int ObjectiveActivateSlot();            // AFortObjectiveBase::ActivateObjective
+	int ObjectiveStartPlayingSlot();        // AFortObjectiveBase::StartPlayingObjective
+	int ObjectiveStopSlot();                // AFortObjectiveBase::StopObjective
+	int MissionObjectiveStatusChangedSlot(); // AFortMission::OnObjectiveStatusChanged
+	int MissionManagerStartPlayingSlot();   // UFortMissionManager::StartPlayingMission (a thunk)
+	int GameStateLoadMissionManagerSlot();  // AFortGameStateZone::LoadMissionManager
+	int PartyBeaconInitSlot();              // APartyBeaconHost::InitHostBeacon
+	int LobbyBeaconInitSlot();              // ALobbyBeaconHost::Init
+	int LobbySetupLobbyStateSlot();         // ALobbyBeaconHost::SetupLobbyState
+	int BeaconRegisterHostSlot();           // AOnlineBeaconHost::RegisterHost
+
+	// UProperty's ExportTextItem / ImportText_Internal vtable slots (every property type overrides them at the same index). Found as the index of a float property's own
+	// overrides in that property's vtable. -1 if not found.
+	int PropertyExportTextItemSlot();
+	int PropertyImportTextSlot();
+
 	// ---- vtable slots and member offsets with no code to read them from (see the top); byte offsets into the vtable / object
 	namespace Fixed730
 	{
-		constexpr int ObjectiveActivateSlot = 0x610;      // AFortObjectiveBase::ActivateObjective
-		constexpr int ObjectiveStartPlayingSlot = 0x618;  // AFortObjectiveBase::StartPlayingObjective
-		constexpr int ObjectiveStopSlot = 0x660;          // AFortObjectiveBase::StopObjective
-		constexpr int MissionObjectiveStatusChangedSlot = 0x6b8; // AFortMission::OnObjectiveStatusChanged
-		constexpr int MissionManagerStartPlayingSlot = 0x600;    // UFortMissionManager::StartPlayingMission
-		constexpr int GameStateLoadMissionManagerSlot = 0x770;   // AFortGameStateZone::LoadMissionManager
-		constexpr int BeaconHostObjectInitSlot = 0x620;   // APartyBeaconHost::InitHostBeacon / ALobbyBeaconHost::Init
-		constexpr int BeaconRegisterHostSlot = 0x628;     // AOnlineBeaconHost::RegisterHost
-		constexpr int LobbySetupLobbyStateSlot = 0x628;   // ALobbyBeaconHost::SetupLobbyState
-		constexpr int PropertyExportTextItemSlot = 0x298; // UProperty::ExportTextItem
-		constexpr int PropertyImportTextSlot = 0x2a0;     // UProperty::ImportText_Internal
-		constexpr int NavReleaseInitialBuildingLockSlot = 0x2c0; // UNavigationSystemV1::ReleaseInitialBuildingLock
 
 		constexpr int MissionInfoPointer = 0x378;         // AFortMission's FortMissionInfo (not reflected)
 		constexpr int DirectorEncounterClass = 0xca0;     // AFortAIDirector's encounter class (not reflected)
-		constexpr int NavBuildingLockFlags = 0x398;       // UNavigationSystemV1 NavBuildingLockFlags (not reflected)
 		constexpr int PrimitiveNavRelevancyFlags = 0xae;  // UPrimitiveComponent nav relevancy cache bits (not reflected)
-		constexpr int FieldArrayDim = 0x30, FieldElementSize = 0x34; // UProperty ArrayDim / ElementSize
 	}
 }

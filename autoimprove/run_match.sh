@@ -12,7 +12,7 @@
 # and stops, while a real server is running.
 NAME=${1:?iteration name}; BOTS=${2:-99}
 STALL_MINUTES=${STALL_MINUTES:-12}
-GAME="/run/media/guestd/General/FortniteLinux/Season 7"
+GAME="${GAME:-/run/media/guestd/General/FortniteLinux/Season 7}"   # GAME=<other season folder> tests the DLL on another build
 PORT="${PORT:-7787}"
 # Seconds from the bots appearing to the bus (default 60; it was 15 until 2026-12-10). With 15 the bots sometimes landed on a map that was still streaming in
 # (first world scan 560-4000 props instead of ~10000, full ~40 s after the bots appear): no chests or floor loot yet, pickaxe brawls, half the wood. That

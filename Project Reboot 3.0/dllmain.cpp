@@ -708,9 +708,9 @@ static bool Zone_Objective_StartPlayingObjective(UObject* Objective)
         auto Mission = *(UObject**)((uint8_t*)Objective + OwnerOffset);
         if (Mission)
         {
-            if (Mission->VFTable)
+            if (auto OnObjStatusChangedFn = ZoneFinder::VirtualAt(Mission->VFTable, ZoneFinder::MissionObjectiveStatusChangedSlot()))
             {
-                auto OnObjStatusChanged = (void (*)(UObject*, UObject*, uint8_t))(Mission->VFTable[ZoneFinder::Fixed730::MissionObjectiveStatusChangedSlot / 8]);
+                auto OnObjStatusChanged = (void (*)(UObject*, UObject*, uint8_t))OnObjStatusChangedFn;
                 OnObjStatusChanged(Mission, Objective, 1);
             }
             else
@@ -918,9 +918,9 @@ static void Zone_Objective_StopObjective(UObject* Objective, uint8_t Status, voi
         if (auto Mission = *(UObject**)((uint8_t*)Objective + OwnerOffset))
         {
             // the mission's OnObjectiveStatusChanged (a slot with no code to read it from, see ZoneFinder.h); a null vtable must not be called through
-            if (Mission->VFTable)
+            if (auto OnObjStatusChangedFn = ZoneFinder::VirtualAt(Mission->VFTable, ZoneFinder::MissionObjectiveStatusChangedSlot()))
             {
-                auto OnObjStatusChanged = (void (*)(UObject*, UObject*, uint8_t))(Mission->VFTable[ZoneFinder::Fixed730::MissionObjectiveStatusChangedSlot / 8]);
+                auto OnObjStatusChanged = (void (*)(UObject*, UObject*, uint8_t))OnObjStatusChangedFn;
                 OnObjStatusChanged(Mission, Objective, Status);
             }
             else
@@ -1230,7 +1230,8 @@ static void Zone_StartLoadedMissions()
     if (MissionsOffset == -1) return;
 
     auto& Missions = MissionMgr->Get<TArray<UObject*>>(MissionsOffset);
-    auto StartPlayingMission = (void (*)(UObject*, UObject*))(MissionMgr->VFTable[ZoneFinder::Fixed730::MissionManagerStartPlayingSlot / 8]);
+    auto StartPlayingMission = (void (*)(UObject*, UObject*))ZoneFinder::VirtualAt(MissionMgr->VFTable, ZoneFinder::MissionManagerStartPlayingSlot());
+    if (!StartPlayingMission) { LOG_WARN(LogDev, "Zone: no StartPlayingMission slot, missions are not started"); return; }
     for (int i = 0; i < Missions.Num(); ++i)
     {
         if (auto Mission = Missions.at(i))
@@ -1340,10 +1341,16 @@ static bool Zone_ListenOnce()
     // 2. Restore stripped WITH_SERVER_CODE virtual methods on AFortObjectiveBase (ActivateObjective, StartPlayingObjective, StopObjective).
     if (auto DefaultObjBase = FindObject<UObject>(L"/Script/FortniteGame.Default__FortObjectiveBase"))
     {
-        VirtualSwap(DefaultObjBase->VFTable, ZoneFinder::Fixed730::ObjectiveActivateSlot / 8, Zone_Objective_ActivateObjective);
-        VirtualSwap(DefaultObjBase->VFTable, ZoneFinder::Fixed730::ObjectiveStartPlayingSlot / 8, Zone_Objective_StartPlayingObjective);
-        VirtualSwap(DefaultObjBase->VFTable, ZoneFinder::Fixed730::ObjectiveStopSlot / 8, Zone_Objective_StopObjective);
-        LOG_INFO(LogDev, "Zone: hooked AFortObjectiveBase virtual methods (ActivateObjective, StartPlayingObjective, StopObjective)");
+        const int ActivateSlot = ZoneFinder::ObjectiveActivateSlot(), StartPlayingSlot = ZoneFinder::ObjectiveStartPlayingSlot(), StopSlot = ZoneFinder::ObjectiveStopSlot();
+        if (ActivateSlot >= 0 && StartPlayingSlot >= 0 && StopSlot >= 0)
+        {
+            VirtualSwap(DefaultObjBase->VFTable, ActivateSlot, Zone_Objective_ActivateObjective);
+            VirtualSwap(DefaultObjBase->VFTable, StartPlayingSlot, Zone_Objective_StartPlayingObjective);
+            VirtualSwap(DefaultObjBase->VFTable, StopSlot, Zone_Objective_StopObjective);
+            LOG_INFO(LogDev, "Zone: hooked AFortObjectiveBase virtual methods (ActivateObjective, StartPlayingObjective, StopObjective)");
+        }
+        else
+            LOG_WARN(LogDev, "Zone: objective virtual slots not found ({} {} {}), objectives are not hooked", ActivateSlot, StartPlayingSlot, StopSlot);
     }
 
     if (auto GameMode = World->Get<UObject*>("AuthorityGameMode"))
@@ -1400,8 +1407,11 @@ static bool Zone_ListenOnce()
                 if (InitRecord)
                 {
                     InitRecord(Record, MgrClass);
-                    auto LoadMissionMgr = (void (*)(UObject*, void*))(ZoneGameState->VFTable[ZoneFinder::Fixed730::GameStateLoadMissionManagerSlot / 8]);
-                    LoadMissionMgr(ZoneGameState, Record);
+                    auto LoadMissionMgr = (void (*)(UObject*, void*))ZoneFinder::VirtualAt(ZoneGameState->VFTable, ZoneFinder::GameStateLoadMissionManagerSlot());
+                    if (LoadMissionMgr)
+                        LoadMissionMgr(ZoneGameState, Record);
+                    else
+                        LOG_WARN(LogDev, "Zone: no LoadMissionManager slot");
                 }
                 MissionMgr = ZoneGameState->Get<UObject*>("MissionManager");
             }

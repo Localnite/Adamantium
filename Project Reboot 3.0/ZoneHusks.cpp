@@ -25,6 +25,7 @@
 #include "hooking.h" // GetFunctionIdxOrPtr
 #include "ZoneFinder.h"
 
+
 namespace
 {
 	// every husk that is out there; also drives the trickle cap
@@ -368,6 +369,15 @@ namespace
 
 namespace Zone
 {
+	// the nav system's NavBuildingLockFlags byte, at the offset the game's own ReleaseInitialBuildingLock uses; a spare zero byte when it is not known
+	static uint8_t* NavLockByte(UObject* Nav)
+	{
+		static uint8_t Spare = 0;
+		static auto AthenaDefault = FindObject(L"/Script/FortniteGame.Default__AthenaNavSystem");
+		const int Offset = ZoneFinder::FindNavLock(AthenaDefault ? AthenaDefault->VFTable : nullptr).FlagsOffset;
+		return Offset > 0 ? (uint8_t*)Nav + Offset : &Spare;
+	}
+
 	static UObject* gTutorialObjective = nullptr;
 
 	// The husks of a mission are spawned by the game itself: the objective's script starts its AI encounters
@@ -718,8 +728,8 @@ namespace Zone
 		}
 		// same vtable slot dllmain.cpp (Zone_Objective_StopObjective) swaps on the default object; the
 		// 20:12 live run showed this call reaching that hook with status 2. Keep the two in step.
-		constexpr int StopObjectiveVSlot = ZoneFinder::Fixed730::ObjectiveStopSlot / 8;
-		auto StopObjective = (void (*)(UObject*, uint8_t, void*, void*))(Obj->VFTable[StopObjectiveVSlot]);
+		auto StopObjective = (void (*)(UObject*, uint8_t, void*, void*))ZoneFinder::VirtualAt(Obj->VFTable, ZoneFinder::ObjectiveStopSlot());
+		if (!StopObjective) { LOG_WARN(LogDev, "Zone: no StopObjective slot"); return; }
 		StopObjective(Obj, 2 /* EFortObjectiveStatus::Succeeded */, nullptr, nullptr);
 	}
 
@@ -817,7 +827,8 @@ namespace Zone
 		};
 
 		// UProperty virtuals on 7.30 (read from the Xbox build; verified to land in the exe before use): ExportTextItem and ImportText_Internal
-		constexpr int ExportSlot = ZoneFinder::Fixed730::PropertyExportTextItemSlot / 8, ImportSlot = ZoneFinder::Fixed730::PropertyImportTextSlot / 8;
+		int ExportSlot() { return ZoneFinder::PropertyExportTextItemSlot(); }
+		int ImportSlot() { return ZoneFinder::PropertyImportTextSlot(); }
 		const char* DefaultsFile = "zone_director_defaults.txt";
 
 		// a no-op FOutputDevice so the import can report errors without a console (vtable: destructor, Serialize, ...)
@@ -842,7 +853,7 @@ namespace Zone
 		{
 			if (!Property) return false;
 			auto VTable = *(void***)Property;
-			return VTable && InsideExe(VTable[Slot]);
+			return VTable && Slot >= 0 && InsideExe(VTable[Slot]);
 		}
 	}
 
@@ -867,15 +878,16 @@ namespace Zone
 				void* Property = Director->GetProperty(Name, false);
 				int Offset = Director->GetOffset(Name, false);
 
-				if (!Property || Offset == -1 || !SlotIsOurs(Property, ExportSlot))
+				if (!Property || Offset == -1 || !SlotIsOurs(Property, ExportSlot()))
 				{
 					LOG_WARN(LogDev, "Zone: director defaults: cannot export {} (property {}, offset {}, ExportTextItem slot {})", Name, Property != nullptr, Offset,
-						Property && (*(void***)Property) ? (uint64_t)(*(void***)Property)[ExportSlot] - Base : 0);
+						Property && (*(void***)Property) ? (uint64_t)(*(void***)Property)[ExportSlot()] - Base : 0);
 					continue;
 				}
 
-				const int ArrayDim = *(int*)((uint8_t*)Property + ZoneFinder::Fixed730::FieldArrayDim);
-				const int ElementSize = *(int*)((uint8_t*)Property + ZoneFinder::Fixed730::FieldElementSize);
+				const auto PropertyAt = ZoneFinder::FindPropertyLayout();
+				const int ArrayDim = PropertyAt.ArrayDim > 0 ? *(int*)((uint8_t*)Property + PropertyAt.ArrayDim) : -1;
+				const int ElementSize = PropertyAt.ElementSize > 0 ? *(int*)((uint8_t*)Property + PropertyAt.ElementSize) : -1;
 
 				if (ArrayDim < 1 || ArrayDim > 64 || ElementSize < 1 || ElementSize > 0x10000)
 				{
@@ -886,7 +898,7 @@ namespace Zone
 				for (int Index = 0; Index < ArrayDim; ++Index)
 				{
 					FString Text;
-					if (!SafeExportText((*(void***)Property)[ExportSlot], Property, &Text, (uint8_t*)Director + Offset + Index * ElementSize, Director) || !Text.Data.Data)
+					if (!SafeExportText((*(void***)Property)[ExportSlot()], Property, &Text, (uint8_t*)Director + Offset + Index * ElementSize, Director) || !Text.Data.Data)
 					{
 						LOG_WARN(LogDev, "Zone: director defaults: exporting {}[{}] faulted or gave nothing", Name, Index);
 						continue;
@@ -948,17 +960,25 @@ namespace Zone
 			if (!Property || Offset == -1)
 				continue; // a Blueprint-only variable
 
-			if (!SlotIsOurs(Property, ImportSlot))
+			if (!SlotIsOurs(Property, ImportSlot()))
 			{
 				LOG_WARN(LogDev, "Zone: director defaults: ImportText slot of {} is not in the exe, giving up", Name);
 				return;
 			}
 
-			const int ElementSize = *(int*)((uint8_t*)Property + ZoneFinder::Fixed730::FieldElementSize);
+			const auto PropertyAt = ZoneFinder::FindPropertyLayout();
+			const int ElementSize = PropertyAt.ElementSize > 0 ? *(int*)((uint8_t*)Property + PropertyAt.ElementSize) : -1;
+
+			if (ElementSize < 1)
+			{
+				LOG_WARN(LogDev, "Zone: director defaults: no element size for {}, giving up", Name);
+				return;
+			}
+
 			std::string Value = Line.substr(Equals + 1);
 			std::wstring Wide(Value.begin(), Value.end());
 			const wchar_t* Result = nullptr;
-			const bool bOk = SafeImportText((*(void***)Property)[ImportSlot], Property, Wide.c_str(), (uint8_t*)Director + Offset + Index * ElementSize, Director, &Device, &Result);
+			const bool bOk = SafeImportText((*(void***)Property)[ImportSlot()], Property, Wide.c_str(), (uint8_t*)Director + Offset + Index * ElementSize, Director, &Device, &Result);
 
 			if (bOk && Result) ++Imported;
 			else { ++Failed; LOG_WARN(LogDev, "Zone: director defaults: importing {} {}", Name, bOk ? "was rejected" : "FAULTED"); }
@@ -1455,7 +1475,7 @@ namespace Zone
 			if (NavOffset != -1 && World->Get<UObject*>(NavOffset))
 			{
 				auto Nav = World->Get<UObject*>(NavOffset);
-				LOG_INFO(LogDev, "Zone:   nav lock flags 0x{:x}, rift rifts-actor count {}", (int)*((uint8_t*)Nav + ZoneFinder::Fixed730::NavBuildingLockFlags),
+				LOG_INFO(LogDev, "Zone:   nav lock flags 0x{:x}, rift rifts-actor count {}", (int)*NavLockByte(Nav),
 					Count(L"/Game/VisualThreatManager/Rifts/Blueprints/B_Rift_Portals.B_Rift_Portals_C"));
 			}
 		}
@@ -1932,7 +1952,7 @@ namespace Zone
 		gNavDone = true;
 		LogNavDataSet(Nav, "on load, before our steps");
 		EnsureNavCollisions(); // before PrepareBoundsAndUnlock refills the nav octree
-		uint8_t* Lock = (uint8_t*)Nav + ZoneFinder::Fixed730::NavBuildingLockFlags;
+		uint8_t* Lock = NavLockByte(Nav);
 		const uint8_t LockBefore = *Lock;
 
 		LOG_INFO(LogDev, "Zone: nav: system {} (class {}), lock flags 0x{:x}", Nav->GetName(), Nav->ClassPrivate ? Nav->ClassPrivate->GetName() : std::string("?"), (int)LockBefore);
@@ -1961,35 +1981,28 @@ namespace Zone
 		// The map's own volume (UnitNavMeshBounds, a unit box at the origin) is left as it is: on a real server the zone's bounds come from
 		// PrepareBoundsAndUnlock below ("Auto generating navigation bounds"), not from a volume. Scaling the volume never produced a tile.
 
-		// b) release the initial build lock the way the real server does: UFortNavSystem::PrepareBoundsAndUnlock (Athena's override jumps to it) builds the
+		// b) release the initial build lock the way the real server does: UFortNavSystem::PrepareBoundsAndUnlock (Athena's override only jumps to it) builds the
 		// FortNavigationGraph the rift queries need and releases the lock, which rebuilds. It takes an FNavigationBounds (0x2c bytes), started from the nav
-		// system's own copy and given our box. Both functions and the copy's offset are found by signature (ZoneFinder.h); the slot is wherever this nav
-		// system's vtable holds one of them.
+		// system's own copy and given our box. The function (by the string it logs) and the copy's offset are found by ZoneFinder.h; the slot is wherever this nav
+		// system's vtable holds it, or a jump to it.
 		const uint64_t Base = (uint64_t)GetModuleHandleW(0);
-		const uint64_t PrepareFns[] = { ZoneFinder::PrepareBoundsAndUnlock(), ZoneFinder::AthenaPrepareBoundsAndUnlock() };
 		const int BoundsOffset = ZoneFinder::NavSystemBoundsOffset();
-		void* PrepareSlot = nullptr;
-		int PrepareIndex = -1;
-		for (int i = 0; Nav->VFTable && i < 0x200 && !PrepareSlot; ++i)
-		{
-			for (auto Fn : PrepareFns)
-			{
-				if (Fn && (uint64_t)Nav->VFTable[i] == Fn) { PrepareSlot = Nav->VFTable[i]; PrepareIndex = i; }
-			}
-		}
-
+		const int PrepareIndex = ZoneFinder::PrepareBoundsSlot(Nav->VFTable);
+		void* PrepareSlot = PrepareIndex >= 0 ? Nav->VFTable[PrepareIndex] : nullptr;
 		LOG_INFO(LogDev, "Zone: nav: PrepareBoundsAndUnlock {} (vtable slot 0x{:x}), bounds copy at 0x{:x}", PrepareSlot ? "found" : "NOT in this nav system's vtable",
 			PrepareIndex * 8, BoundsOffset);
 
-		if (PrepareSlot && BoundsOffset > 0)
-		{
-			alignas(8) uint8_t Bounds[0x2c];
-			memcpy(Bounds, (uint8_t*)Nav + BoundsOffset, sizeof(Bounds));
-			*(FVector*)(Bounds + 0x04) = FVector(Center.X - Half.X, Center.Y - Half.Y, Center.Z - Half.Z);
-			*(FVector*)(Bounds + 0x10) = FVector(Center.X + Half.X, Center.Y + Half.Y, Center.Z + Half.Z);
-			Bounds[0x1c] = 1;
+		const auto Layout = ZoneFinder::FindNavBoundsLayout();
 
-			// +0x24 is the bounds' level, a weak pointer (object index, serial number). UFortNavSystem::GatherNavigationBounds drops the bounds when it does not
+		if (PrepareSlot && BoundsOffset > 0 && Layout.Size > 0 && Layout.Size <= 0x80)
+		{
+			alignas(8) uint8_t Bounds[0x80];
+			memcpy(Bounds, (uint8_t*)Nav + BoundsOffset, Layout.Size);
+			*(FVector*)(Bounds + Layout.Min) = FVector(Center.X - Half.X, Center.Y - Half.Y, Center.Z - Half.Z);
+			*(FVector*)(Bounds + Layout.Max) = FVector(Center.X + Half.X, Center.Y + Half.Y, Center.Z + Half.Z);
+			Bounds[Layout.Valid] = 1;
+
+			// the bounds' level is a weak pointer (object index, serial number). UFortNavSystem::GatherNavigationBounds drops the bounds when it does not
 			// resolve, which is why the unlock used to build nothing: point it at the persistent level. A serial number of 0 means no weak pointer was ever made
 			// to the level; one is given the way FUObjectArray::AllocateSerialNumber would, from a range the engine's counter does not reach.
 			static int LevelOffset = World->GetOffset("PersistentLevel", false);
@@ -1997,9 +2010,9 @@ namespace Zone
 			auto Item = Level ? GetItemByIndex(Level->InternalIndex) : nullptr;
 			if (Item && Item->SerialNumber == 0)
 				Item->SerialNumber = 0x40000000 + Level->InternalIndex;
-			*(int*)(Bounds + 0x24) = Level ? Level->InternalIndex : -1;
-			*(int*)(Bounds + 0x28) = Item ? Item->SerialNumber : 0;
-			LOG_INFO(LogDev, "Zone: nav: bounds level {} (index {}, serial {})", Level ? Level->GetName() : std::string("NONE"), *(int*)(Bounds + 0x24), *(int*)(Bounds + 0x28));
+			*(int*)(Bounds + Layout.Level) = Level ? Level->InternalIndex : -1;
+			*(int*)(Bounds + Layout.Level + 4) = Item ? Item->SerialNumber : 0;
+			LOG_INFO(LogDev, "Zone: nav: bounds level {} (index {}, serial {})", Level ? Level->GetName() : std::string("NONE"), *(int*)(Bounds + Layout.Level), *(int*)(Bounds + Layout.Level + 4));
 
 			const bool bOk = SafeVirtualCall(PrepareSlot, Nav, Bounds);
 			LOG_INFO(LogDev, "Zone: nav: PrepareBoundsAndUnlock {}, lock 0x{:x} -> 0x{:x}", bOk ? "ran" : "FAULTED", (int)LockBefore, (int)*Lock);
@@ -2009,7 +2022,8 @@ namespace Zone
 		// c) the lock is still set: ReleaseInitialBuildingLock clears the initial lock and rebuilds; failing that clear the bit as Limbo does
 		if (*Lock != 0)
 		{
-			void* ReleaseSlot = Nav->VFTable ? Nav->VFTable[ZoneFinder::Fixed730::NavReleaseInitialBuildingLockSlot / 8] : nullptr;
+			const int ReleaseIndex = ZoneFinder::FindNavLock(nullptr).Slot; // found by NavLockByte above
+			void* ReleaseSlot = ReleaseIndex >= 0 && Nav->VFTable ? Nav->VFTable[ReleaseIndex] : nullptr;
 			if (ReleaseSlot && InsideExe(ReleaseSlot))
 			{
 				const bool bOk = SafeVirtualCall(ReleaseSlot, Nav, nullptr);
@@ -2018,7 +2032,7 @@ namespace Zone
 
 			if (*Lock != 0)
 			{
-				*Lock &= ~4;
+				*Lock &= ZoneFinder::FindNavLock(nullptr).KeepMask; // the same AND the game's own override does
 				LOG_INFO(LogDev, "Zone: nav: cleared the initial lock bit by hand, lock now 0x{:x}", (int)*Lock);
 			}
 		}

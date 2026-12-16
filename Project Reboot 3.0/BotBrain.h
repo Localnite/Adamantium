@@ -64,6 +64,45 @@
 #include "RebootConfig.h"
 #include "BotRules.h"
 
+// Navigation classes moved out of Engine into their own module with 4.21: the NavigationSystem module's NavigationSystemV1, RecastNavMesh, NavMeshBoundsVolume...
+// are /Script/NavigationSystem.* there, but /Script/Engine.NavigationSystem, /Script/Engine.RecastNavMesh... on 4.20 and before. NavW / NavA take the 4.21+ path
+// and give back the one this build has (decided once, by which of the two system classes exists).
+inline bool NavOldLayout()
+{
+	static int Layout = -1; // 0 = NavigationSystem module (4.21+), 1 = Engine (4.20 and before)
+
+	if (Layout < 0)
+	{
+		if (FindObject<UObject>("/Script/NavigationSystem.NavigationSystemV1")) Layout = 0;
+		else if (FindObject<UObject>("/Script/Engine.NavigationSystem")) Layout = 1;
+		else return false; // not loaded yet: ask again next time
+	}
+
+	return Layout == 1;
+}
+
+inline std::string NavA(const char* Path)
+{
+	std::string S(Path);
+
+	if (NavOldLayout())
+	{
+		auto Swap = [&](const char* From, const char* To) { for (size_t At = S.find(From); At != std::string::npos; At = S.find(From, At + strlen(To))) S.replace(At, strlen(From), To); };
+		Swap("/Script/NavigationSystem.", "/Script/Engine.");
+		Swap("NavigationSystemV1", "NavigationSystem");
+	}
+
+	return S;
+}
+
+inline std::wstring NavW(const wchar_t* Path)
+{
+	const std::string Narrow = [&] { std::wstring W(Path); std::string R; for (auto C : W) R += (char)C; return R; }();
+	const std::string Out = NavA(Narrow.c_str());
+	return std::wstring(Out.begin(), Out.end());
+}
+
+
 uint8 ToDeathCause(const FGameplayTagContainer& TagContainer, bool bWasDBNO, AFortPawn* Pawn); // FortPlayerController.cpp
 
 // ===========================================================================
@@ -115,6 +154,7 @@ inline bool gFootsteps = true;         // bots hear footsteps
 inline bool gUnstick = true;          // the long-stuck ladder
 inline bool gNavMeshTest = false;     // log whether the mesh has links down from ledges and through railings
 inline bool gNavMesh = true;          // default on: native Recast mesh routes static-world travel, the grid handles player builds and is the fallback (-BOT_NOMESH disables)
+inline bool gDumpCode = false;        // test (-BOT_DUMPCODE): write the decrypted executable sections of the exe to ./reboot_code_dump/ once (offline reverse engineering of builds whose code is encrypted on disk)
 inline bool gMeshReady = false;       // the mesh exists under at least one bot
 inline int gMeshRoutes = 0, gMeshFallbacks = 0;
 inline bool gMoveAssist = true;        // also press a very light movement input while walking, so the game replicates a nonzero acceleration (other players' screens then animate walking instead of idle)
@@ -1293,8 +1333,8 @@ namespace BotBrain
 		if (!World || !gNavMesh || !gEngineAINoise)
 			return false;
 
-		static auto Fn = FindObject<UFunction>(L"/Script/NavigationSystem.NavigationSystemV1.K2_GetRandomReachablePointInRadius");
-		static const char* Path = "/Script/NavigationSystem.NavigationSystemV1.K2_GetRandomReachablePointInRadius";
+		static auto Fn = FindObject<UFunction>(NavW(L"/Script/NavigationSystem.NavigationSystemV1.K2_GetRandomReachablePointInRadius").c_str());
+		static const std::string Path = NavA("/Script/NavigationSystem.NavigationSystemV1.K2_GetRandomReachablePointInRadius");
 		static int NavSysOffset = World->GetOffset("NavigationSystem", false);
 		static int ContextOffset = FindOffsetStruct(Path, "WorldContextObject", false);
 		static int OriginOffset = FindOffsetStruct(Path, "Origin", false);
@@ -3470,17 +3510,17 @@ namespace BotBrain
 		if (gNavState == -1 && !bForceMesh)
 			return GridPath(Start, End, Out) == 1;
 
-		static auto FindPathFn = FindObject<UFunction>(L"/Script/NavigationSystem.NavigationSystemV1.FindPathToLocationSynchronously");
-		static auto NavDefault = FindObject(L"/Script/NavigationSystem.Default__NavigationSystemV1");
+		static auto FindPathFn = FindObject<UFunction>(NavW(L"/Script/NavigationSystem.NavigationSystemV1.FindPathToLocationSynchronously").c_str());
+		static auto NavDefault = FindObject(NavW(L"/Script/NavigationSystem.Default__NavigationSystemV1").c_str());
 
 		if (!FindPathFn || !NavDefault)
 			return false;
 
 		static int ParamsSize = FindPathFn->GetPropertiesSize();
-		static int WorldOffset = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.FindPathToLocationSynchronously", "WorldContextObject", false);
-		static int StartOffset = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.FindPathToLocationSynchronously", "PathStart", false);
-		static int EndOffset = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.FindPathToLocationSynchronously", "PathEnd", false);
-		static int ReturnOffset = FindOffsetStruct("/Script/NavigationSystem.NavigationSystemV1.FindPathToLocationSynchronously", "ReturnValue", false);
+		static int WorldOffset = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.FindPathToLocationSynchronously"), "WorldContextObject", false);
+		static int StartOffset = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.FindPathToLocationSynchronously"), "PathStart", false);
+		static int EndOffset = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.FindPathToLocationSynchronously"), "PathEnd", false);
+		static int ReturnOffset = FindOffsetStruct(NavA("/Script/NavigationSystem.NavigationSystemV1.FindPathToLocationSynchronously"), "ReturnValue", false);
 
 		if (WorldOffset == -1 || StartOffset == -1 || EndOffset == -1 || ReturnOffset == -1)
 			return false;

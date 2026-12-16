@@ -1,6 +1,7 @@
 #include "FortLootPackage.h"
 
 #include <chrono>
+#include <unordered_set>
 
 #include "DataTable.h"
 #include "KismetMathLibrary.h"
@@ -38,6 +39,46 @@ void LogLootTimings(const char* Label)
 
 #define LOOTING_MAP_TYPE std::map // uhhh // TODO (Milxnor) switch bad to map
 
+// A data table's row map is read straight from memory, and iterating one that is not what we think it is (a table that is being loaded, a stale pointer, a layout that
+// differs on an older build) walks off into unmapped memory and takes the whole server down (Season 3.5, late floor loot, once in five runs). Check the table's memory
+// before iterating it, and say which table was refused.
+static bool LootMemoryReadable(const void* Address, size_t Size)
+{
+    if (!Address || Size == 0) return Size == 0;
+
+    MEMORY_BASIC_INFORMATION Info{};
+    if (!VirtualQuery(Address, &Info, sizeof(Info))) return false;
+    if (Info.State != MEM_COMMIT || (Info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+
+    return (const uint8_t*)Address + Size <= (const uint8_t*)Info.BaseAddress + Info.RegionSize;
+}
+
+static bool DataTableRowMapUsable(UDataTable* Table)
+{
+    struct RawArray { void* Data; int Num; int Max; };
+    struct RawBits { uint32_t Inline[4]; uint32_t* Secondary; int NumBits; int MaxBits; };
+    struct RawSparse { RawArray Data; RawBits Flags; };
+
+    static std::unordered_set<void*> Refused;
+    auto Refuse = [&](const char* Why) { if (Refused.insert(Table).second) LOG_WARN(LogLoot, "Loot: not iterating data table {} ({}): {}", (void*)Table, Table && LootMemoryReadable(Table, 0x40) ? Table->GetName() : std::string("?"), Why); return false; };
+
+    if (!LootMemoryReadable(Table, 0x80)) return Refuse("object memory is not readable");
+
+    auto& Map = Table->GetRowMap();
+    if (!LootMemoryReadable(&Map, sizeof(RawSparse))) return Refuse("row map memory is not readable");
+
+    const auto& Sparse = *(const RawSparse*)&Map;
+    if (Sparse.Data.Num < 0 || Sparse.Data.Num > Sparse.Data.Max || Sparse.Data.Max > 4000000) return Refuse("row map element count is out of range");
+    if (Sparse.Flags.NumBits < Sparse.Data.Num || Sparse.Flags.NumBits > Sparse.Flags.MaxBits || Sparse.Flags.NumBits > 4000000) return Refuse("row map bit count is out of range");
+
+    if (Sparse.Data.Num > 0 && !LootMemoryReadable(Sparse.Data.Data, 32)) return Refuse("row map elements are not readable");
+
+    const void* Bits = Sparse.Flags.MaxBits > 128 ? (const void*)Sparse.Flags.Secondary : (const void*)Sparse.Flags.Inline;
+    if (Sparse.Flags.NumBits > 0 && !LootMemoryReadable(Bits, ((size_t)Sparse.Flags.NumBits + 31) / 32 * 4)) return Refuse("row map allocation flags are not readable");
+
+    return true;
+}
+
 template <typename RowStructType = uint8>
 void CollectDataTablesRows(const std::vector<UDataTable*>& DataTables, LOOTING_MAP_TYPE<FName, RowStructType*>* OutMap, std::function<bool(FName, RowStructType*)> Check = []() { return true; })
 {
@@ -47,6 +88,9 @@ void CollectDataTablesRows(const std::vector<UDataTable*>& DataTables, LOOTING_M
 
     for (UDataTable* DataTable : DataTables)
     {
+        if (!DataTable)
+            continue;
+
         if (!Addresses::LoadAsset && !DataTable->IsValidLowLevel())
         {
             // LOG_INFO(LogDev, "INvalid table!");
@@ -63,7 +107,8 @@ void CollectDataTablesRows(const std::vector<UDataTable*>& DataTables, LOOTING_M
 
             for (int i = 0; i < ParentTables.Num(); ++i)
             {
-                DataTablesToIterate.push_back(ParentTables.at(i));
+                if (auto Parent = ParentTables.at(i))
+                    DataTablesToIterate.push_back(Parent);
             }
         }
 
@@ -72,6 +117,9 @@ void CollectDataTablesRows(const std::vector<UDataTable*>& DataTables, LOOTING_M
 
     for (auto CurrentDataTable : DataTablesToIterate)
     {
+        if (!DataTableRowMapUsable(CurrentDataTable))
+            continue;
+
         for (TPair<FName, uint8_t*>& CurrentPair : CurrentDataTable->GetRowMap())
         {
             if (Check(CurrentPair.Key(), (RowStructType*)CurrentPair.Value()))
@@ -675,8 +723,9 @@ std::vector<LootDrop> PickLootDrops(FName TierGroupName, int WorldLevel, int For
 
             bool bCachedTablesValid = OldVersionTablesListen == Globals::AmountOfListens && !OldVersionLTDTables.empty() && !OldVersionLPTables.empty();
 
-            for (auto Table : OldVersionLTDTables) bCachedTablesValid = bCachedTablesValid && Table && Table->IsValidLowLevel();
-            for (auto Table : OldVersionLPTables) bCachedTablesValid = bCachedTablesValid && Table && Table->IsValidLowLevel();
+            // a freed table's slot can be reused by another object (a level, a package): the pointer still looks valid, so also check what it is
+            for (auto Table : OldVersionLTDTables) bCachedTablesValid = bCachedTablesValid && Table && Table->IsValidLowLevel() && Table->IsA(UDataTable::StaticClass());
+            for (auto Table : OldVersionLPTables) bCachedTablesValid = bCachedTablesValid && Table && Table->IsValidLowLevel() && Table->IsA(UDataTable::StaticClass());
 
             if (bCachedTablesValid)
             {

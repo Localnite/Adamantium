@@ -27,7 +27,9 @@ struct FUObjectItem
 			return;
 		}
 
-		int32 NewValue = StartValue | int32(FlagToSet);
+		// the new value was computed and then dropped here, so AddToRoot() never rooted anything and objects it was meant to keep (the loot tables) were garbage collected
+		// mid-match (a stale pointer into a reused slot crashed the next loot spawn). Store it, atomically like the engine does.
+		_InterlockedOr((volatile long*)&Flags, (long)int32(FlagToSet));
 	}
 
 	FORCEINLINE void SetRootSet()
