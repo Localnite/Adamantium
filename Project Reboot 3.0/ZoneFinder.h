@@ -8,10 +8,9 @@
 // ~/Documents/FortniteLinux/stw-tools/re/sig730.py, which grows each pattern until it matches exactly once; rip-relative and
 // call displacements are wildcarded like Reboot's own patterns. Offsets the game's own code uses are read back out of that code.
 //
-// What is NOT found here and why: the vtable slots of server functions the client exe was compiled without (the objective's
-// Activate/StartPlaying/StopObjective, the mission's OnObjectiveStatusChanged, ...). Their entries point at shared one-instruction
-// stubs (ret / xor eax,eax; ret) that nothing in the exe calls, so there is no code to read the slot from; like the vtable offsets
-// upstream Reboot keeps per version (NetDriver.cpp), they are the named constants at the bottom, held to 7.30.
+// There are no fixed offsets or vtable indices left: slots are the index of a signature-found function in a default object's vtable (the objective's three
+// stub virtuals sit next to real neighbours), and the object offsets are reflected properties (FortMission.MissionInfo, FortAIDirector.BaseEncounterClass,
+// ActorComponent.bCanEverAffectNavigation and the bit before it).
 namespace ZoneFinder
 {
 	bool Is730(); // the build these signatures and constants were made from (Engine_Version 422-424; Fortnite_Version reads as the CL here)
@@ -103,13 +102,4 @@ namespace ZoneFinder
 	// overrides in that property's vtable. -1 if not found.
 	int PropertyExportTextItemSlot();
 	int PropertyImportTextSlot();
-
-	// ---- vtable slots and member offsets with no code to read them from (see the top); byte offsets into the vtable / object
-	namespace Fixed730
-	{
-
-		constexpr int MissionInfoPointer = 0x378;         // AFortMission's FortMissionInfo (not reflected)
-		constexpr int DirectorEncounterClass = 0xca0;     // AFortAIDirector's encounter class (not reflected)
-		constexpr int PrimitiveNavRelevancyFlags = 0xae;  // UPrimitiveComponent nav relevancy cache bits (not reflected)
-	}
 }

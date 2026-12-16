@@ -759,8 +759,15 @@ namespace Zone
 
 		const bool b730 = Engine_Version >= 422 && Engine_Version <= 424;
 
-		// the mission's FortMissionInfo (not a reflected property; seen in 7.30.1's regenerate-profile code, see ZoneFinder.h)
-		constexpr int InfoPointerOffset = ZoneFinder::Fixed730::MissionInfoPointer;
+		// the mission's FortMissionInfo (the reflected MissionInfo property)
+		const int InfoPointerOffset = Mission->GetOffset("MissionInfo", false);
+
+		if (InfoPointerOffset == -1)
+		{
+			LOG_WARN(LogDev, "Zone: encounter set-up skipped, the mission has no MissionInfo property");
+			return;
+		}
+
 		UObject*& InfoPointer = *(UObject**)((uint8_t*)Mission + InfoPointerOffset);
 
 		int OptionsOffset = Mission->GetOffset("GeneratedMissionOptions", false);
@@ -1577,16 +1584,17 @@ namespace Zone
 		auto Director = (GameMode && DirectorOffset != -1) ? GameMode->Get<UObject*>(DirectorOffset) : nullptr;
 
 		static int MissionRoleOffset = Mission->GetOffset("Role", false);
-		constexpr int EncounterClassOffset = ZoneFinder::Fixed730::DirectorEncounterClass;
+		// the director's encounter class is its reflected BaseEncounterClass (a class property the Blueprint director sets and the native one leaves empty)
+		const int EncounterClassOffset = Director ? Director->GetOffset("BaseEncounterClass", false) : -1;
 		LOG_INFO(LogDev, "Zone: StartMissionAIEncounterFromGeneratedProfile called on {}: role {}, director {} ({}), encounter class {}",
 			Mission->GetName(), MissionRoleOffset != -1 ? (int)*((uint8_t*)Mission + MissionRoleOffset) : -1, Director ? Director->GetName() : std::string("NONE"),
 			Director && Director->ClassPrivate ? Director->ClassPrivate->GetName() : std::string("-"),
-			Director ? *(void**)((uint8_t*)Director + EncounterClassOffset) : nullptr);
+			Director && EncounterClassOffset != -1 ? *(void**)((uint8_t*)Director + EncounterClassOffset) : nullptr);
 
 		// StartEncounterWithInitData returns null straight away unless the director's encounter class (not reflected, see ZoneFinder.h) holds a CLASS deriving
 		// from FortAIEncounterInfo (it checks the class hierarchy, then constructs the encounter object from it). The Blueprint director sets it and the
 		// native one leaves it empty, so the constructor's zero stayed and nothing was ever created.
-		if (Director && !*(UObject**)((uint8_t*)Director + EncounterClassOffset))
+		if (Director && EncounterClassOffset != -1 && !*(UObject**)((uint8_t*)Director + EncounterClassOffset))
 		{
 			static auto EncounterInfoClass = FindObject<UClass>(L"/Script/FortniteGame.FortAIEncounterInfo");
 			static int BaseClassOffset = Director->GetOffset("BaseEncounterClass", false);
@@ -1736,21 +1744,25 @@ namespace Zone
 			static int MeshOffset = FindOffsetStruct("/Script/Engine.StaticMeshComponent", "StaticMesh", false);
 
 			static int AffectOffset = FindOffsetStruct("/Script/Engine.ActorComponent", "bCanEverAffectNavigation", false);
+
+			// the component's bits: bCanEverAffectNavigation is reflected, and the engine's "navigation relevant" cache (UActorComponent::bNavigationRelevant) is the bit
+			// declared right before it
+			static uint8_t AffectMask = AffectOffset != -1 ? GetFieldMask(FindPropertyStruct("/Script/Engine.ActorComponent", "bCanEverAffectNavigation", false)) : 0;
+			const uint8_t CacheMask = AffectMask >> 1;
 			int States[4] = {}, Total = 0, WithNavMesh = 0;
 
-			if (ComponentClass && MeshOffset != -1)
+			if (ComponentClass && MeshOffset != -1 && AffectOffset != -1 && CacheMask)
 			{
 				for (auto Component : GetAllObjectsOfClass(ComponentClass))
 				{
 					if (!Component || Component->GetName().starts_with("Default__"))
 						continue;
 
-					constexpr int NavFlagsOffset = ZoneFinder::Fixed730::PrimitiveNavRelevancyFlags;
-					const uint8_t Flags = *((uint8_t*)Component + NavFlagsOffset);
+					const uint8_t Flags = *((uint8_t*)Component + AffectOffset);
 					++Total;
 					auto CheckMesh = Component->Get<UObject*>(MeshOffset);
-					if (CheckMesh && CheckMesh->Get<UObject*>(NavCollisionOffset)) { ++WithNavMesh; ++States[(Flags >> 2) & 3]; }
-					if (!(Flags & 0x8) || (Flags & 0x4))
+					if (CheckMesh && CheckMesh->Get<UObject*>(NavCollisionOffset)) { ++WithNavMesh; ++States[((Flags & CacheMask) ? 1 : 0) | ((Flags & AffectMask) ? 2 : 0)]; }
+					if (!(Flags & AffectMask) || (Flags & CacheMask))
 						continue; // never affects navigation, or already relevant
 
 					auto Mesh = Component->Get<UObject*>(MeshOffset);
@@ -1758,7 +1770,7 @@ namespace Zone
 						continue;
 
 					// what IsNavigationRelevant now answers for this component (its mesh has the object); PrepareBoundsAndUnlock's octree refill reads the cache
-					*((uint8_t*)Component + NavFlagsOffset) |= 0x4;
+					*((uint8_t*)Component + AffectOffset) |= CacheMask;
 					++Refreshed;
 				}
 			}
