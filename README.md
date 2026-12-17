@@ -6,8 +6,8 @@ Below are the key points about this project:
 
 ## Features
 
-1. **Bot Support**: The project includes rule-based AI bots. (only tested on S7 v7.00-.30, may not work well or at all on older seasons.)
-2. **Experimental Save The World Support**: Experimental STW support is included, results may vary.
+1. **Bot Support**: The project includes rule-based AI bots. (Confirmed to at least be working on v1.10-7.x)
+2. **Experimental Save The World Support**: Experimental STW support is included, results may vary (Only tested and usable on 7.30, Tutorial is fully playable and first mission is a WIP).
 
 
 All existing features from Project Reboot carry over.
