@@ -456,7 +456,7 @@ namespace Zone
 		if (gStarted || !Cfg.bMatchmaking) return;
 		gStarted = true;
 
-		if (Engine_Version < 422 || Engine_Version > 424)
+		if (Fortnite_Version < 7.3)
 		{
 			LOG_WARN(LogDev, "Zone matchmaking: the reservation beacon addresses are for 7.30 only, not opening it");
 			return;
