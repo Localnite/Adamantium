@@ -1230,6 +1230,42 @@ static inline AActor* GetCurrentAircraft(AFortGameStateAthena* GameState)
 	return Aircrafts->Num() > 0 ? Aircrafts->at(0) : nullptr;
 }
 
+// Whether the bus has reached the point where a real player's jump button works (the drop start the game sets in the aircraft's flight info). Bots left the bus the
+// moment their landing target was in range, which could be well before that: the user, 2026-12-16, "bots jump out of the bus before players actually can".
+// With no readable drop time (another build) this says yes, as before.
+static inline bool BusDropOpen(AFortGameStateAthena* GameState, AActor* Aircraft)
+{
+	if (!Aircraft || !GameState)
+		return true;
+
+	static int FlightInfoOffset = Aircraft->GetOffset("FlightInfo", false);
+	static int DropStartOffset = Aircraft->GetOffset("DropStartTime", false);
+	float DropStart = 0.0f;
+
+	if (FlightInfoOffset != -1)
+		DropStart = Aircraft->GetPtr<FAircraftFlightInfo>(FlightInfoOffset)->GetTimeTillDropStart();
+	else if (DropStartOffset != -1)
+		DropStart = Aircraft->Get<float>(DropStartOffset);
+	else
+		return true;
+
+	const float Now = GameState->GetServerWorldTimeSeconds();
+
+	// 0, or a time far from the server clock, is not a drop time we can trust
+	if (DropStart <= 1.0f || DropStart > Now + 900.0f)
+		return true;
+
+	static bool bLogged = false;
+
+	if (!bLogged && Now >= DropStart)
+	{
+		bLogged = true;
+		LOG_INFO(LogBots, "BotJump: the bus drop is open (drop start {:.1f}, server time {:.1f}); bots may leave now", DropStart, Now);
+	}
+
+	return Now >= DropStart;
+}
+
 // TeleportTo refuses a spot another pawn already occupies. Bots leaving the bus all start from the bus position, and bots dropped late share a
 // landing target (iter37: 40 refused late drops, 7 bots left on the spawn island after five tries). Spread the spots, widening each try, and as a
 // last resort move the pawn without a collision check: a bot high in the sky has nothing to overlap with.
@@ -3819,7 +3855,7 @@ namespace Bots
 				const float Now = UGameplayStatics::GetTimeSeconds(GetWorld());
 				AActor* Aircraft = GetCurrentAircraft(GameState);
 
-				if (Aircraft && BotBrain::ShouldJump(PlayerBot.Brain, Aircraft->GetActorLocation(), Now, PlayerBot.Id, BotBrain::GetActorYaw(Aircraft)))
+				if (Aircraft && BusDropOpen(GameState, Aircraft) && BotBrain::ShouldJump(PlayerBot.Brain, Aircraft->GetActorLocation(), Now, PlayerBot.Id, BotBrain::GetActorYaw(Aircraft)))
 				{
 					BOT_CRUMB("Tick:bot-jump", PlayerBot.Id);
 					PlayerBot.bJumpedFromBus = true;
