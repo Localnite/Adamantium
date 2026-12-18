@@ -1141,6 +1141,26 @@ static inline void EnableBotServerSimulation(AController* Controller, AFortPlaye
 {
 	PlayerState->SetIsBot(false);
 
+	// The engine ticks every player controller as if somebody sat at it: each bot's PlayerInput evaluated the whole key map every frame (the sampler found that code behind a fifth
+	// of a 99-bot server's CPU, and its stack ended in UPlayerInput). The bots never use it, so their controllers do not tick (reboot.ini [Bots] StopControllerTick).
+	if (RebootConfig::Get().Bots.bStopControllerTick)
+	{
+		static auto SetActorTickEnabledFn = FindObject<UFunction>(L"/Script/Engine.Actor.SetActorTickEnabled");
+		static bool bLoggedStop = false;
+
+		if (SetActorTickEnabledFn)
+		{
+			struct { bool bEnabled; } Params{ false };
+			Controller->ProcessEvent(SetActorTickEnabledFn, &Params);
+		}
+
+		if (!bLoggedStop)
+		{
+			bLoggedStop = true;
+			LOG_INFO(LogBots, "BotSim: the bots' controllers do not tick (StopControllerTick, tick function found: {})", SetActorTickEnabledFn != nullptr);
+		}
+	}
+
 	if (Controller->GetPawn() == Pawn)
 		Controller->UnPossess();
 

@@ -1,5 +1,8 @@
 #include "Object.h"
 
+#include <mutex>
+#include <unordered_map>
+
 #include "addresses.h"
 
 #include "Class.h"
@@ -7,24 +10,19 @@
 #include "UObjectArray.h"
 #include "Package.h"
 
-void* UObject::GetProperty(const std::string& ChildName, bool bWarnIfNotFound) const
+// GetProperty(name) is called by name from the bots' per-frame code (SetPawnBit, GetPawnBitOn, ...). Every call walked the whole class chain and turned each property's
+// name into a string through a ProcessEvent of KismetStringLibrary.Conv_NameToString (FName::ToString, UnrealNames.cpp): about 370 engine calls and 130 us per lookup,
+// and the string it makes is never freed. That was a third of the bots' time (measured 2026-12-18 with -BOT_PROF=1). A class's properties never change, so the answer
+// (also "not there") is kept per class and name, and only the first lookup walks.
+static void* WalkProperty(UClass* Class, const std::string& ChildName, bool bWarnIfNotFound)
 {
-	for (auto CurrentClass = ClassPrivate; CurrentClass; CurrentClass = *(UClass**)(__int64(CurrentClass) + Offsets::SuperStruct))
+	for (auto CurrentClass = Class; CurrentClass; CurrentClass = *(UClass**)(__int64(CurrentClass) + Offsets::SuperStruct))
 	{
 		void* Property = *(void**)(__int64(CurrentClass) + Offsets::Children);
 
 		if (Property)
 		{
-			// LOG_INFO(LogDev, "Reading prop name..");
-
 			std::string PropName = GetFNameOfProp(Property)->ToString();
-
-			// LOG_INFO(LogDev, "PropName: {}", PropName);
-
-			if (PropName == ChildName)
-			{
-				return Property;
-			}
 
 			while (Property)
 			{
@@ -44,6 +42,37 @@ void* UObject::GetProperty(const std::string& ChildName, bool bWarnIfNotFound) c
 
 	return nullptr;
 }
+
+static void* FindPropertyCached(UClass* Class, const std::string& ChildName, bool bWarnIfNotFound)
+{
+	static std::mutex Lock;
+	static std::unordered_map<UClass*, std::unordered_map<std::string, void*>> Cache;
+
+	{
+		std::lock_guard<std::mutex> Guard(Lock);
+		auto PerClass = Cache.find(Class);
+
+		if (PerClass != Cache.end())
+		{
+			auto Found = PerClass->second.find(ChildName);
+
+			if (Found != PerClass->second.end())
+				return Found->second;
+		}
+	}
+
+	void* Property = WalkProperty(Class, ChildName, bWarnIfNotFound); // not under the lock: the walk calls into the engine
+
+	std::lock_guard<std::mutex> Guard(Lock);
+	Cache[Class][ChildName] = Property;
+	return Property;
+}
+
+void* UObject::GetProperty(const std::string& ChildName, bool bWarnIfNotFound) const
+{
+	return FindPropertyCached(ClassPrivate, ChildName, bWarnIfNotFound);
+}
+
 
 
 void* UObject::GetPropertyFunc(const std::string& ChildName, bool bWarnIfNotFound)
@@ -84,40 +113,7 @@ void* UObject::GetPropertyFunc(const std::string& ChildName, bool bWarnIfNotFoun
 
 void* UObject::GetProperty(const std::string& ChildName, bool bWarnIfNotFound)
 {
-	for (auto CurrentClass = ClassPrivate; CurrentClass; CurrentClass = *(UClass**)(__int64(CurrentClass) + Offsets::SuperStruct))
-	{
-		void* Property = *(void**)(__int64(CurrentClass) + Offsets::Children);
-
-		if (Property)
-		{
-			// LOG_INFO(LogDev, "Reading prop name..");
-
-			std::string PropName = GetFNameOfProp(Property)->ToString();
-
-			// LOG_INFO(LogDev, "PropName: {}", PropName);
-
-			if (PropName == ChildName)
-			{
-				return Property;
-			}
-
-			while (Property)
-			{
-				if (PropName == ChildName)
-				{
-					return Property;
-				}
-
-				Property = GetNext(Property);
-				PropName = Property ? GetFNameOfProp(Property)->ToString() : "";
-			}
-		}
-	}
-
-	if (bWarnIfNotFound)
-		LOG_WARN(LogFinder, "Unable to find0{}", ChildName);
-
-	return nullptr;
+	return FindPropertyCached(ClassPrivate, ChildName, bWarnIfNotFound);
 }
 
 int UObject::GetOffset(const std::string& ChildName, bool bWarnIfNotFound)

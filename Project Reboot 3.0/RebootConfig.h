@@ -34,6 +34,7 @@ namespace RebootConfig
 		bool bExit = false;         // test: close the server when it ends
 		bool bWatch = false;        // watch mode: bots leave human players alone (autoimprove/watch.sh), so the person can walk among them and watch
 		bool bNavBuild = false;     // explore the navigation map, save it and close
+		bool bStopControllerTick = true; // a bot's player controller does not tick: the engine would run its whole player-input evaluation for every bot every frame (about a fifth of a 99-bot server's CPU, measured with a code sampler on 2026-12-18) and the bots never use it
 		bool bNavMesh = true;       // the engine navigation mesh next to the bots' own grid; building it freezes the server for a few seconds once
 		std::string Playlist;       // playlist to play, empty = the default
 		std::string NameMode = "csv";        // where bot names come from: csv = the NameFile below, autogen = made up from two word lists (Shadow Wolf42)
@@ -106,6 +107,8 @@ namespace RebootConfig
 			"MaxSeconds=900\r\n"
 			"Exit=false\r\n"
 			"NavBuild=false\r\n"
+			"; true = a bot's player controller does not tick (saves a fifth of the server's CPU with 99 bots); false = it ticks like a player's\r\n"
+			"StopControllerTick=true\r\n"
 			"; playlist to play, empty = the default\r\n"
 			"Playlist=\r\n"
 			"; where bot names come from: csv = the NameFile (one name per line), autogen = made-up names\r\n"
@@ -246,6 +249,7 @@ namespace RebootConfig
 		Out.Bots.SpawnBudgetMs = (float)Number(L"Bots", L"SpawnBudgetMs", Out.Bots.SpawnBudgetMs);
 		Out.Bots.bWatch = Flag(L"Bots", L"Watch", Out.Bots.bWatch);
 		Out.Bots.bNavBuild = Flag(L"Bots", L"NavBuild", Out.Bots.bNavBuild);
+		Out.Bots.bStopControllerTick = Flag(L"Bots", L"StopControllerTick", Out.Bots.bStopControllerTick);
 		Out.Bots.bNavMesh = Flag(L"Bots", L"NavMesh", Out.Bots.bNavMesh);
 		Out.Bots.Playlist = Text(L"Bots", L"Playlist", "");
 		Out.Bots.NameMode = Text(L"Bots", L"NameMode", "csv");
